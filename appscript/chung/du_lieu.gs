@@ -19,6 +19,51 @@ const RO_HOP_LE = {
   du_an: ["Sản phẩm A", "Đào tạo nội bộ", "Tài liệu & Quy trình", "Thử nghiệm / R&D"]
 };
 const COT_JSON = { skill: 1, duong_dan: 1, tien_do: 1, lich_su: 1, hinh_anh: 1 };
+const MAX_GHI_CHU_LEN = 2000;
+const MAX_LICH_SU_CHARS = 40000;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+
+/** Danh sách lệnh workflow gui_lenh được phép đẩy vào hàng đợi worker (có thể cấu hình thêm qua Script Properties khóa WORKFLOW_CMD_ALLOWLIST, phân tách dấu phẩy). */
+const DEFAULT_WF_CMD_ALLOWLIST = ["run_step", "retry_step", "approve_gate", "revise_step", "finalize"];
+
+function layWfCmdAllowlist_() {
+  const map = {};
+  DEFAULT_WF_CMD_ALLOWLIST.forEach(c => { map[c] = 1; });
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty("WORKFLOW_CMD_ALLOWLIST");
+    if (raw) {
+      raw.split(",").map(s => s.trim()).filter(Boolean).forEach(c => { map[c] = 1; });
+    }
+  } catch (e) {}
+  return map;
+}
+
+function kiemWfCmdHopLe_(cmd, allowMapOpt) {
+  const c = String(cmd || "").trim();
+  if (!c) throw new Error("gui_lenh thiếu tên lệnh cmd");
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(c)) throw new Error("Tên lệnh cmd không hợp lệ");
+  const allow = allowMapOpt || layWfCmdAllowlist_();
+  if (!allow[c]) {
+    throw new Error("Lệnh workflow '" + c + "' không nằm trong danh sách cho phép (WORKFLOW_CMD_ALLOWLIST)");
+  }
+  return c;
+}
+
+/** Cắt mảng lich_su giữ các dòng mới nhất sao cho tổng kích thước JSON luôn dưới ~40.000 ký tự (dưới trần 50.000 ký tự/ô của Sheet). */
+function catLichSuTheoDungLuong_(ls, maxChars) {
+  const limit = maxChars || MAX_LICH_SU_CHARS;
+  let arr = Array.isArray(ls) ? ls.slice(-120) : [];
+  while (arr.length > 1 && JSON.stringify(arr).length > limit) {
+    arr.shift();
+  }
+  if (arr.length === 1 && JSON.stringify(arr).length > limit) {
+    const one = Object.assign({}, arr[0]);
+    const budget = Math.max(200, limit - 120);
+    one.text = String(one.text || "").slice(0, budget);
+    arr = [one];
+  }
+  return arr;
+}
 
 /** Chống formula injection khi ghi dữ liệu do người dùng / agent gửi vào Google Sheet. */
 function escapeSheetCell_(val, maxLen) {
@@ -63,20 +108,25 @@ function khoiTaoSheetMau() {
     const ts = String(Date.now());
     shMeta.getRange(2, 1, 2, 2).setNumberFormat("@").setValues([["phien_ban", ts], ["ver_the", ts]]);
   }
-  const shCfg = ensureTab(TAB_CAU_HINH, ["khoa", "gia_tri"]);
-  if (shCfg.getLastRow() < 2) {
-    const randomKey = "bv_" + Utilities.getUuid().replace(/-/g, "");
-    shCfg.getRange(2, 1, 1, 2).setNumberFormat("@").setValues([["api_key", randomKey]]);
-  }
+  ensureTab(TAB_CAU_HINH, ["khoa", "gia_tri"]);
   ensureTab(TAB_NHAT_KY, ["thoi_gian", "nguon", "action", "doi_tuong", "ket_qua"]);
   tabCauHinhRo_();
+  // Khởi tạo sẵn map khóa riêng cho từng agent trong Script Properties nếu chưa có (không lưu khóa trong Sheet)
+  const sp = PropertiesService.getScriptProperties();
+  if (!sp.getProperty("AGENT_API_KEYS") && !Object.keys(sp.getProperties()).some(k => k.indexOf("API_KEY_") === 0)) {
+    const sampleKeys = {};
+    ["claude", "agy", "codex", "mcp"].forEach(function (ag) {
+      sampleKeys["bv_" + ag + "_" + Utilities.getUuid().replace(/-/g, "")] = ag;
+    });
+    sp.setProperty("AGENT_API_KEYS", JSON.stringify(sampleKeys));
+  }
   ["Sheet1", "Trang tính1"].forEach(function (defName) {
     const defSh = ss.getSheetByName(defName);
     if (defSh && defSh.getLastRow() === 0 && ss.getSheets().length > 1) {
       try { ss.deleteSheet(defSh); } catch (e) {}
     }
   });
-  return "Đã khởi tạo xong các tab chuẩn trên Google Sheet.";
+  return "Đã khởi tạo xong các tab chuẩn trên Google Sheet và sinh AGENT_API_KEYS trong Script Properties (xem Cài đặt dự án -> Thuộc tính tập lệnh).";
 }
 
 function kiemCotHopLe_(bang, cot) {
@@ -87,31 +137,53 @@ function kiemCotHopLe_(bang, cot) {
   }
 }
 
-function docThe_(sh) {
+function docThe_(sh, opts) {
+  const strictJson = !!(opts && opts.strictJson);
   const v = sh.getDataRange().getValues();
+  if (!v.length) return [];
   const h = v[0];
   const out = [];
   for (let i = 1; i < v.length; i++) {
     if (!v[i][0]) continue;
     const c = { _row: i + 1 };
+    const badCols = [];
     h.forEach((k, j) => {
       let x = v[i][j];
       if (x === "" || x === null) return;
       if (x instanceof Date) x = Utilities.formatDate(x, "Asia/Ho_Chi_Minh", "yyyy-MM-dd");
-      if (COT_JSON[k]) { try { x = JSON.parse(x); } catch (e) { return; } }
+      if (COT_JSON[k]) {
+        try {
+          x = JSON.parse(x);
+        } catch (e) {
+          badCols.push(k);
+          if (strictJson) {
+            throw new Error("Dữ liệu JSON bị hỏng ở thẻ '" + String(v[i][0]) + "' (dòng " + (i + 1) + ", cột '" + k + "'). Từ chối ghi đè để bảo vệ dữ liệu gốc.");
+          }
+          return;
+        }
+      }
       c[k] = (k === "han" || k === "ky_hop") ? String(x) : x;
     });
+    if (badCols.length) c._corrupt_json_cols = badCols;
     out.push(c);
   }
   return out;
 }
 
 function ghiDong_(sh, row, c) {
+  if (c && Array.isArray(c._corrupt_json_cols) && c._corrupt_json_cols.length) {
+    throw new Error("Thẻ '" + c.id + "' có cột JSON hỏng (" + c._corrupt_json_cols.join(", ") + "); không ghi đè thành rỗng.");
+  }
   damBaoCotThe_(sh);
   const vals = COT_THE.map(k => {
     const x = c[k];
     if (x === undefined || x === null) return "";
-    return COT_JSON[k] ? JSON.stringify(x) : escapeSheetCell_(x);
+    if (COT_JSON[k]) {
+      const s = JSON.stringify(x);
+      if (s.length > 49500) throw new Error("Cột JSON '" + k + "' vượt giới hạn an toàn 49.500 ký tự của một ô Google Sheet");
+      return s;
+    }
+    return escapeSheetCell_(x);
   });
   sh.getRange(row, 1, 1, COT_THE.length).setNumberFormat("@").setValues([vals]);
 }
@@ -342,6 +414,7 @@ function capNhatWorkflow(skill, lenh, buocMa, opts, tacGia) {
       }
       run.cac_buoc = steps;
     } else if (lenh === "gui_lenh") {
+      const validCmd = kiemWfCmdHopLe_(opts.cmd);
       if (!run.bat_dau || run.trang_thai === "xong" || run.trang_thai === "loi" || run.trang_thai === "cho" || opts.reset_steps) {
         run.bat_dau = nowIso;
         steps = {};
@@ -364,7 +437,7 @@ function capNhatWorkflow(skill, lenh, buocMa, opts, tacGia) {
       run.cac_buoc = steps;
       duLieu.pending_cmd = {
         id: Utilities.getUuid().slice(0, 8),
-        cmd: String(opts.cmd || ""),
+        cmd: validCmd,
         buoc: String(buocMa || ""),
         payload: opts.payload || {},
         at: nowIso
@@ -605,8 +678,11 @@ function capNhatThe(id, patch, themLichSu, tacGia) {
   if (!lock.tryLock(10000)) throw new Error("Hệ thống đang bận, thử lại sau vài giây");
   try {
     const sh = tab_(TAB_THE);
-    const c = docThe_(sh).find(x => x.id === id);
+    const c = docThe_(sh, { strictJson: true }).find(x => x.id === id);
     if (!c) throw new Error("Không có thẻ " + id);
+    if (themLichSu && String(themLichSu).length > MAX_GHI_CHU_LEN) {
+      throw new Error("ghi_chu vượt quá giới hạn " + MAX_GHI_CHU_LEN + " ký tự (" + String(themLichSu).length + " ký tự)");
+    }
     if (patch && patch.cot !== undefined && patch.cot !== null && String(patch.cot).trim() !== "") {
       kiemCotHopLe_(c.bang, String(patch.cot).trim());
     }
@@ -626,9 +702,9 @@ function capNhatThe(id, patch, themLichSu, tacGia) {
       c.hinh_anh = oldImgs;
     }
     if (themLichSu) {
-      const ls = Array.isArray(c.lich_su) ? c.lich_su : [];
-      ls.push({ at: stamp_(), text: (tacGia ? "[" + tacGia + "] " : "") + themLichSu });
-      c.lich_su = ls.slice(-60);
+      const ls = Array.isArray(c.lich_su) ? c.lich_su.slice() : [];
+      ls.push({ at: stamp_(), text: (tacGia ? "[" + tacGia + "] " : "") + String(themLichSu).slice(0, MAX_GHI_CHU_LEN) });
+      c.lich_su = catLichSuTheoDungLuong_(ls, MAX_LICH_SU_CHARS);
     }
     c.cap_nhat = new Date().toISOString();
     if (!c.ky) c.ky = trichKy_([c.viec, c.luong, c.buoc_tiep].join(" "));

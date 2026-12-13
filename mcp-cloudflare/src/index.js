@@ -1,6 +1,6 @@
 // MCP server "bang-viec" trên Cloudflare Workers (Streamable HTTP, không trạng thái).
 // Chỉ là lớp chuyển tiếp: mọi đọc/ghi đi thẳng vào Web App Apps Script -> Google Sheet (nguồn thật duy nhất).
-// Xác thực: header "Authorization: Bearer <MCP_TOKEN>" hoặc đường dẫn /mcp/<MCP_TOKEN> (cho client di động / web không đặt được header).
+// Xác thực chuẩn: header "Authorization: Bearer <MCP_TOKEN>". (Đường dẫn cũ /mcp/<token> chỉ giữ tạm thời kèm cảnh báo DEPRECATED trong log).
 
 const SERVER = { name: "bang-viec", version: "1.0.0" };
 const PROTOCOL = "2025-06-18";
@@ -298,7 +298,11 @@ function tokenOk(req, url, env) {
   const h = req.headers.get("authorization") || "";
   if (h === `Bearer ${env.MCP_TOKEN}`) return true;
   const cleanPath = url.pathname.replace(/\/+$/, "");
-  return cleanPath === `/mcp/${env.MCP_TOKEN}`;
+  if (cleanPath === `/mcp/${env.MCP_TOKEN}`) {
+    console.warn("[DEPRECATED] Xác thực MCP qua đường dẫn URL (/mcp/<token>) không an toàn và sẽ bị gỡ bỏ trong bản sau. Vui lòng chuyển sang header 'Authorization: Bearer <token>'.");
+    return true;
+  }
+  return false;
 }
 
 export default {

@@ -14,5 +14,5 @@ APPS_SCRIPT_URL = "<PASTE_YOUR_APPS_SCRIPT_API_WEBAPP_URL>"
 READ_CACHE_SECONDS = "30"
 
 # Đặt 2 khóa bí mật qua Wrangler (không ghi vào file này):
-#   wrangler secret put BV_API_KEY   # giá trị api_key ở tab cau_hinh ô B2
-#   wrangler secret put MCP_TOKEN    # token bảo vệ cổng /mcp
+#   wrangler secret put BV_API_KEY   # khóa riêng dành cho agent "mcp" trong Script Properties (AGENT_API_KEYS hoặc API_KEY_MCP)
+#   wrangler secret put MCP_TOKEN    # token bảo vệ cổng /mcp (gửi qua header Authorization: Bearer <MCP_TOKEN>)

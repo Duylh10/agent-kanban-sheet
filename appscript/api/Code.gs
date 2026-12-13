@@ -4,12 +4,37 @@ function jsonOut_(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-function layApiKey_() {
-  var sh = tab_(TAB_CAU_HINH);
-  var v = sh.getDataRange().getValues();
-  for (var i = 0; i < v.length; i++) {
-    if (String(v[i][0] || "").trim() === "api_key") {
-      return String(v[i][1] || "").trim();
+/**
+ * Xác thực khóa API theo từng Agent từ Script Properties (KHÔNG đọc khóa từ tab cau_hinh!B2).
+ * Hỗ trợ 2 cách khai báo trong Script Properties của dự án BangViec-API:
+ *   1) Khóa AGENT_API_KEYS chứa JSON map: {"<key_rieng_1>": "claude", "<key_rieng_2>": "agy", ...}
+ *   2) Các khóa lẻ API_KEY_<AGENT> = "<key_rieng>", ví dụ API_KEY_CLAUDE -> agent "claude"
+ * Trả về tên agent đã xác thực (lowercase), hoặc "" nếu khóa không hợp lệ.
+ */
+function timAgentTheoApiKey_(gotKey, propsObjOpt) {
+  var k = String(gotKey || "").trim();
+  if (!k) return "";
+  var props = propsObjOpt || PropertiesService.getScriptProperties().getProperties();
+  if (props && props.AGENT_API_KEYS) {
+    try {
+      var map = JSON.parse(String(props.AGENT_API_KEYS));
+      if (map && typeof map === "object" && Object.prototype.hasOwnProperty.call(map, k)) {
+        var name = String(map[k] || "").trim().toLowerCase();
+        if (/^[a-z0-9_-]{1,32}$/.test(name)) return name;
+      }
+    } catch (e) {}
+  }
+  if (props) {
+    var keys = Object.keys(props);
+    for (var i = 0; i < keys.length; i++) {
+      var pk = keys[i];
+      if (pk.indexOf("API_KEY_") === 0) {
+        var expected = String(props[pk] || "").trim();
+        if (expected && expected === k) {
+          var ag = pk.slice("API_KEY_".length).trim().toLowerCase();
+          if (/^[a-z0-9_-]{1,32}$/.test(ag)) return ag;
+        }
+      }
     }
   }
   return "";
@@ -44,16 +69,15 @@ function doPost(e) {
     return jsonOut_({ ok: false, loi: "json" });
   }
 
-  var nguon = String(body.nguon || "api").trim();
   var action = String(body.action || "").trim();
   var theId = String(body.the || body.id || "").trim();
 
-  var expectedKey = layApiKey_();
-  var gotKey = String(body.key || "").trim();
-  if (!expectedKey || !gotKey || gotKey !== expectedKey) {
+  var nguon = timAgentTheoApiKey_(body.key);
+  if (!nguon) {
     // Chỉ trả lỗi xác thực, tuyệt đối không ghi Sheet khi khóa chưa hợp lệ.
     return jsonOut_({ ok: false, loi: "key" });
   }
+  // Máy chủ tự gán nguon theo khóa đã xác thực, bỏ qua body.nguon / body.tac_gia do client tự khai.
 
   try {
     if (action === "doc") {
@@ -142,6 +166,10 @@ function doPost(e) {
         patch.duong_dan = body.duong_dan;
       }
       var ghiChu = body.ghi_chu ? String(body.ghi_chu).trim() : "";
+      if (ghiChu.length > MAX_GHI_CHU_LEN) {
+        ghiNhatKy_(nguon, action, theId, "ghi_chu_qua_dai");
+        return jsonOut_({ ok: false, loi: "ghi_chu vượt quá " + MAX_GHI_CHU_LEN + " ký tự" });
+      }
       if (!ghiChu && patch.cot && !ticks.length && !boTicks.length) {
         ghiChu = "Chuyển cột: " + patch.cot;
       }
@@ -236,34 +264,51 @@ function doPost(e) {
     }
 
     if (action === "upload_drive") {
+      var rootFolderId = String(PropertiesService.getScriptProperties().getProperty("UPLOAD_ROOT_FOLDER_ID") || "").trim();
+      if (!rootFolderId) {
+        ghiNhatKy_(nguon, action, "", "chua_cau_hinh_upload_folder");
+        return jsonOut_({ ok: false, loi: "chua_cau_hinh_UPLOAD_ROOT_FOLDER_ID" });
+      }
       var folderSlug = String(body.folder_slug || "default").trim();
-      var fname = String(body.filename || "file.bin").trim();
+      if (!/^[a-zA-Z0-9._-]{1,80}$/.test(folderSlug)) {
+        return jsonOut_({ ok: false, loi: "folder_slug_khong_hop_le" });
+      }
+      var fname = String(body.filename || "file.bin").trim().replace(/[\/\\]/g, "_").slice(0, 180);
       var mimeType = String(body.mime_type || "application/octet-stream").trim();
-      var b64 = String(body.data_b64 || "");
+      var b64 = String(body.data_b64 || "").trim();
       if (!b64) return jsonOut_({ ok: false, loi: "thieu_data_b64" });
-      var rootIt = DriveApp.getFoldersByName("AgentKanban_Web_Outputs");
-      var rootFolder = rootIt.hasNext() ? rootIt.next() : DriveApp.createFolder("AgentKanban_Web_Outputs");
+      // Kiểm sơ bộ độ dài chuỗi base64 trước khi giải mã để chặn tải trọng > 10 MB
+      if (b64.length > Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 64) {
+        ghiNhatKy_(nguon, action, fname, "vuot_10mb");
+        return jsonOut_({ ok: false, loi: "kich_thuoc_vuot_10mb" });
+      }
+      var bytes = Utilities.base64Decode(b64);
+      if (bytes.length > MAX_UPLOAD_BYTES) {
+        ghiNhatKy_(nguon, action, fname, "vuot_10mb");
+        return jsonOut_({ ok: false, loi: "kich_thuoc_vuot_10mb" });
+      }
+      var rootFolder = DriveApp.getFolderById(rootFolderId);
       var subIt = rootFolder.getFoldersByName(folderSlug);
       var subFolder = subIt.hasNext() ? subIt.next() : rootFolder.createFolder(folderSlug);
-      var bytes = Utilities.base64Decode(b64);
       var blob = Utilities.newBlob(bytes, mimeType, fname);
       var f = subFolder.createFile(blob);
+      ghiNhatKy_(nguon, action, f.getId(), "ok:" + bytes.length + "B");
       return jsonOut_({ ok: true, id: f.getId(), name: f.getName(), webViewLink: f.getUrl() });
     }
 
     // ===== v2: truy nguồn gốc & tra cứu =====
     if (action === "su_kien") {
-      var rsk = ghiSuKien({ the_id: theId || body.the_id, ky: body.ky, tac_gia: body.tac_gia || nguon, loai: body.loai, noi_dung: body.noi_dung, can_cu: body.can_cu, so_chot: body.so_chot, thoi_gian: body.thoi_gian, ma_tags: body.ma_tags });
+      var rsk = ghiSuKien({ the_id: theId || body.the_id, ky: body.ky, tac_gia: nguon, loai: body.loai, noi_dung: body.noi_dung, can_cu: body.can_cu, so_chot: body.so_chot, thoi_gian: body.thoi_gian, ma_tags: body.ma_tags });
       ghiNhatKy_(nguon, action, theId, "ok:" + rsk.su_kien.id + (rsk.warnings.length ? " warn:" + rsk.warnings.join(",") : ""));
       return jsonOut_({ ok: true, su_kien: rsk.su_kien, can_cu_moi: rsk.can_cu_moi, so_chot_moi: rsk.so_chot_moi, warnings: rsk.warnings, phienBan: phienBan() });
     }
     if (action === "can_cu") {
-      var rcc = ghiCanCu(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: body.tac_gia || nguon, key: undefined }));
+      var rcc = ghiCanCu(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: nguon, key: undefined }));
       ghiNhatKy_(nguon, action, theId, "ok:" + rcc.can_cu.id);
       return jsonOut_({ ok: true, can_cu: rcc.can_cu });
     }
     if (action === "so_chot") {
-      var rsc = ghiSoChot(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: body.tac_gia || nguon, key: undefined }));
+      var rsc = ghiSoChot(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: nguon, key: undefined }));
       ghiNhatKy_(nguon, action, theId, "ok:" + rsc.so_chot.id);
       return jsonOut_({ ok: true, so_chot: rsc.so_chot, replaced_id: rsc.replaced_id, warnings: rsc.warnings });
     }
@@ -281,7 +326,7 @@ function doPost(e) {
     }
     if (action === "ro_moc") {
       if (body.buoc !== undefined && body.buoc !== null && body.buoc !== "") {
-        var rm = ghiMoc(String(body.ro || ""), String(body.ky || ""), body.buoc, body.nhan, body.tac_gia || nguon);
+        var rm = ghiMoc(String(body.ro || ""), String(body.ky || ""), body.buoc, body.nhan, nguon);
         ghiNhatKy_(nguon, action, rm.ro + "|" + rm.ky, "ok:" + rm.buoc + "/" + rm.tong);
         return jsonOut_({ ok: true, moc: rm });
       }
@@ -302,7 +347,7 @@ function doPost(e) {
       return jsonOut_({ ok: true, cau_hinh: outCfg, phienBan: phienBan() });
     }
     if (action === "them_ro" || action === "sua_ro") {
-      var kq = action === "them_ro" ? themRo(body, body.tac_gia || nguon) : suaRo(body, body.tac_gia || nguon);
+      var kq = action === "them_ro" ? themRo(body, nguon) : suaRo(body, nguon);
       ghiNhatKy_(nguon, action, kq.bang + "|" + kq.ro, "ok");
       return jsonOut_({ ok: true, ro: kq, phienBan: phienBan() });
     }
