@@ -19,7 +19,14 @@ function ghiNhatKy_(nguon, action, theId, ketQua) {
   try {
     var sh = tab_(TAB_NHAT_KY);
     var ts = Utilities.formatDate(new Date(), "Asia/Ho_Chi_Minh", "yyyy-MM-dd HH:mm:ss");
-    sh.appendRow([ts, String(nguon || ""), String(action || ""), String(theId || ""), String(ketQua || "")]);
+    var row = [
+      ts,
+      escapeSheetCell_(nguon || "", 500),
+      escapeSheetCell_(action || "", 500),
+      escapeSheetCell_(theId || "", 500),
+      escapeSheetCell_(ketQua || "", 500)
+    ];
+    sh.appendRow(row);
   } catch (e) {}
 }
 
@@ -33,7 +40,7 @@ function doPost(e) {
     var raw = e && e.postData && e.postData.contents ? e.postData.contents : "{}";
     body = JSON.parse(raw);
   } catch (err) {
-    ghiNhatKy_("", "parse", "", "loi_json");
+    // Không ghi vào Sheet trước khi xác thực khóa để chống spam và formula injection từ bên ngoài.
     return jsonOut_({ ok: false, loi: "json" });
   }
 
@@ -44,7 +51,7 @@ function doPost(e) {
   var expectedKey = layApiKey_();
   var gotKey = String(body.key || "").trim();
   if (!expectedKey || !gotKey || gotKey !== expectedKey) {
-    ghiNhatKy_(nguon, action, theId, "sai_key");
+    // Chỉ trả lỗi xác thực, tuyệt đối không ghi Sheet khi khóa chưa hợp lệ.
     return jsonOut_({ ok: false, loi: "key" });
   }
 

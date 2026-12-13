@@ -20,6 +20,17 @@ const RO_HOP_LE = {
 };
 const COT_JSON = { skill: 1, duong_dan: 1, tien_do: 1, lich_su: 1, hinh_anh: 1 };
 
+/** Chống formula injection khi ghi dữ liệu do người dùng / agent gửi vào Google Sheet. */
+function escapeSheetCell_(val, maxLen) {
+  if (val === undefined || val === null) return "";
+  let s = String(val);
+  if (maxLen && maxLen > 0 && s.length > maxLen) s = s.slice(0, maxLen);
+  if (/^[\s]*[=+\-@]/.test(s) || /^[\t\r\n]/.test(s)) {
+    return "'" + s;
+  }
+  return s;
+}
+
 function laySheetId_() {
   const localId = (typeof LOCAL_SHEET_ID === "string" && LOCAL_SHEET_ID.trim()) ? LOCAL_SHEET_ID.trim() : "";
   const prop = PropertiesService.getScriptProperties().getProperty("SHEET_ID");
@@ -100,7 +111,7 @@ function ghiDong_(sh, row, c) {
   const vals = COT_THE.map(k => {
     const x = c[k];
     if (x === undefined || x === null) return "";
-    return COT_JSON[k] ? JSON.stringify(x) : String(x);
+    return COT_JSON[k] ? JSON.stringify(x) : escapeSheetCell_(x);
   });
   sh.getRange(row, 1, 1, COT_THE.length).setNumberFormat("@").setValues([vals]);
 }
@@ -415,7 +426,17 @@ function capNhatWorkflow(skill, lenh, buocMa, opts, tacGia) {
       run.du_lieu = JSON.parse(duLieuStr);
     }
 
-    const rowVals = [run.skill, run.trang_thai, run.buoc_hien_tai, run.bat_dau, run.cap_nhat, JSON.stringify(run.cac_buoc || {}), run.the_id || "", run.nguon || "", duLieuStr];
+    const rowVals = [
+      escapeSheetCell_(run.skill, 200),
+      escapeSheetCell_(run.trang_thai, 60),
+      escapeSheetCell_(run.buoc_hien_tai, 60),
+      escapeSheetCell_(run.bat_dau, 60),
+      escapeSheetCell_(run.cap_nhat, 60),
+      JSON.stringify(run.cac_buoc || {}),
+      escapeSheetCell_(run.the_id || "", 200),
+      escapeSheetCell_(run.nguon || "", 120),
+      duLieuStr
+    ];
     sh.getRange(rowIdx, 1, 1, 9).setNumberFormat("@").setValues([rowVals]);
     tangPhienBan_();
     return run;
@@ -513,7 +534,18 @@ function luuMau(body) {
         break;
       }
     }
-    const vals = [id, ten, skill, slug, taoLuc, String(tongMs), cacBuocStr, dlStr, skStr, body.an ? "1" : ""];
+    const vals = [
+      escapeSheetCell_(id, 120),
+      escapeSheetCell_(ten, 300),
+      escapeSheetCell_(skill, 200),
+      escapeSheetCell_(slug, 200),
+      escapeSheetCell_(taoLuc, 60),
+      String(tongMs),
+      cacBuocStr,
+      dlStr,
+      skStr,
+      body.an ? "1" : ""
+    ];
     sh.getRange(rowIdx, 1, 1, 10).setNumberFormat("@").setValues([vals]);
     return { id: id, ten: ten, skill: skill, slug: slug, tao_luc: taoLuc, tong_ms: tongMs };
   } finally { lock.releaseLock(); }
@@ -727,7 +759,14 @@ function tangPhienBanThe_() {
 function ghiLoiV2_(nguon, ham, theId, e) {
   try {
     const ts = Utilities.formatDate(new Date(), "Asia/Ho_Chi_Minh", "yyyy-MM-dd HH:mm:ss");
-    tab_(TAB_NHAT_KY).appendRow([ts, String(nguon || ""), "v2_su_kien_loi", String(theId || ""), String(ham) + ": " + String(e && e.message ? e.message : e).slice(0, 400)]);
+    const msg = String(ham) + ": " + String(e && e.message ? e.message : e);
+    tab_(TAB_NHAT_KY).appendRow([
+      ts,
+      escapeSheetCell_(nguon || "", 500),
+      "v2_su_kien_loi",
+      escapeSheetCell_(theId || "", 500),
+      escapeSheetCell_(msg, 500)
+    ]);
   } catch (x) {}
 }
 
@@ -765,7 +804,7 @@ function themDongV2_(ten, cot, rows) {
   const vals = rows.map(o => cot.map(k => {
     const x = o[k];
     if (x === undefined || x === null) return "";
-    return JSON_V2[k] ? JSON.stringify(x) : String(x);
+    return JSON_V2[k] ? JSON.stringify(x) : escapeSheetCell_(x);
   }));
   sh.getRange(sh.getLastRow() + 1, 1, vals.length, cot.length).setNumberFormat("@").setValues(vals);
 }
@@ -968,7 +1007,14 @@ function ghiMoc(ro, ky, buoc, nhan, tacGia) {
     const v = sh.getDataRange().getValues();
     let row = sh.getLastRow() + 1;
     for (let i = 1; i < v.length; i++) if (String(v[i][0]) === ro && String(v[i][1]) === String(ky || "")) { row = i + 1; break; }
-    const vals = [ro, String(ky || ""), String(n), String(nhan || MC[ro][n - 1]).slice(0, 60), new Date().toISOString(), String(tacGia || "")];
+    const vals = [
+      escapeSheetCell_(ro, 120),
+      escapeSheetCell_(ky || "", 60),
+      String(n),
+      escapeSheetCell_(String(nhan || MC[ro][n - 1]).slice(0, 60), 60),
+      new Date().toISOString(),
+      escapeSheetCell_(tacGia || "", 120)
+    ];
     sh.getRange(row, 1, 1, COT_MOC.length).setNumberFormat("@").setValues([vals]);
     try { ghiSuKienNoLock_({ the_id: "", ky: ky, tac_gia: tacGia, loai: "viec_lam", noi_dung: "Mốc rổ " + ro + (ky ? " " + ky : "") + ": bước " + n + "/" + MC[ro].length + " — " + vals[3] }); } catch (e) { ghiLoiV2_(tacGia, "ghiMoc", ro, e); }
     return { ro: ro, ky: String(ky || ""), buoc: n, tong: MC[ro].length, nhan: vals[3] };
@@ -1075,7 +1121,8 @@ function ghiRo_(body, tacGia, laThem) {
     if (cu[5]) for (let i = 1; i < v.length; i++)
       if (String(v[i][1]) === ten && String(v[i][0]) !== bang && String(v[i][5] || "") && String(v[i][5]) !== cu[5])
         throw new Error("Rổ cùng tên ở bảng " + v[i][0] + " đang có mốc khác (tab ro_moc chưa tách theo bảng)");
-    sh.getRange(row > 0 ? row : sh.getLastRow() + 1, 1, 1, COT_CAU_HINH_RO.length).setNumberFormat("@").setValues([cu]);
+    const safeCu = cu.map((val, idx) => (idx === 5 ? String(val || "") : escapeSheetCell_(val)));
+    sh.getRange(row > 0 ? row : sh.getLastRow() + 1, 1, 1, COT_CAU_HINH_RO.length).setNumberFormat("@").setValues([safeCu]);
     CFG_RO_MEMO_ = null;
     tangPhienBan_();
     try { ghiSuKienNoLock_({ the_id: "", ky: "", tac_gia: tacGia || "api", loai: "viec_lam", noi_dung: (laThem ? "Thêm" : "Sửa") + " rổ " + bang + " / " + ten }); }
