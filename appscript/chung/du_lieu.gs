@@ -139,13 +139,35 @@ function kiemCotHopLe_(bang, cot) {
 
 function docThe_(sh, opts) {
   const strictJson = !!(opts && opts.strictJson);
-  const v = sh.getDataRange().getValues();
-  if (!v.length) return [];
+  const onlyId = opts && opts.onlyId ? String(opts.onlyId).trim() : "";
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return [];
+  const lastCol = Math.min(Math.max(sh.getLastColumn(), COT_THE.length), 30);
+
+  let v;
+  let rowOffset = 0;
+  if (onlyId) {
+    // Chỉ đọc cột A (id) để định vị đúng dòng cần tìm, tránh kéo toàn bộ bảng
+    const idCol = sh.getRange(2, 1, lastRow - 1, 1).getValues();
+    let hitRow = -1;
+    for (let i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0] || "").trim() === onlyId) { hitRow = i + 2; break; }
+    }
+    if (hitRow === -1) return [];
+    const header = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+    const rowData = sh.getRange(hitRow, 1, 1, lastCol).getValues()[0];
+    v = [header, rowData];
+    rowOffset = hitRow - 2;
+  } else {
+    v = sh.getRange(1, 1, lastRow, lastCol).getValues();
+  }
+
   const h = v[0];
   const out = [];
   for (let i = 1; i < v.length; i++) {
     if (!v[i][0]) continue;
-    const c = { _row: i + 1 };
+    const realRow = i + 1 + rowOffset;
+    const c = { _row: realRow };
     const badCols = [];
     h.forEach((k, j) => {
       let x = v[i][j];
@@ -157,7 +179,7 @@ function docThe_(sh, opts) {
         } catch (e) {
           badCols.push(k);
           if (strictJson) {
-            throw new Error("Dữ liệu JSON bị hỏng ở thẻ '" + String(v[i][0]) + "' (dòng " + (i + 1) + ", cột '" + k + "'). Từ chối ghi đè để bảo vệ dữ liệu gốc.");
+            throw new Error("Dữ liệu JSON bị hỏng ở thẻ '" + String(v[i][0]) + "' (dòng " + realRow + ", cột '" + k + "'). Từ chối ghi đè để bảo vệ dữ liệu gốc.");
           }
           return;
         }
@@ -217,15 +239,22 @@ function xoaCache_(ver) {
   } catch (e) {}
 }
 
+function docMetaRows_() {
+  const m = tab_(TAB_META);
+  const lastRow = m.getLastRow();
+  if (lastRow < 1) return [];
+  return m.getRange(1, 1, lastRow, 2).getValues();
+}
+
 function phienBan() {
-  const v = tab_(TAB_META).getDataRange().getValues();
+  const v = docMetaRows_();
   for (const r of v) if (r[0] === "phien_ban") return String(r[1]);
   return "0";
 }
 
 function docHeartbeat_() {
   try {
-    const v = tab_(TAB_META).getDataRange().getValues();
+    const v = docMetaRows_();
     for (const r of v) {
       if (r[0] === "worker_heartbeat" && r[1]) {
         return JSON.parse(String(r[1]));
@@ -236,23 +265,30 @@ function docHeartbeat_() {
 }
 
 function capNhatHeartbeat(hb) {
-  const m = tab_(TAB_META);
-  const v = m.getDataRange().getValues();
-  const payload = Object.assign({}, hb || {}, { ts: new Date().toISOString() });
-  const raw = JSON.stringify(payload);
-  for (let i = 0; i < v.length; i++) {
-    if (v[i][0] === "worker_heartbeat") {
-      m.getRange(i + 1, 2).setNumberFormat("@").setValue(raw);
-      return payload;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error("Hệ thống đang bận, thử lại sau vài giây");
+  try {
+    const m = tab_(TAB_META);
+    const lastRow = Math.max(m.getLastRow(), 1);
+    const v = m.getRange(1, 1, lastRow, 2).getValues();
+    const payload = Object.assign({}, hb || {}, { ts: new Date().toISOString() });
+    const raw = JSON.stringify(payload);
+    for (let i = 0; i < v.length; i++) {
+      if (v[i][0] === "worker_heartbeat") {
+        m.getRange(i + 1, 2).setNumberFormat("@").setValue(raw);
+        return payload;
+      }
     }
+    m.appendRow(["worker_heartbeat", raw]);
+    m.getRange(m.getLastRow(), 1, 1, 2).setNumberFormat("@");
+    return payload;
+  } finally {
+    lock.releaseLock();
   }
-  m.appendRow(["worker_heartbeat", raw]);
-  m.getRange(m.getLastRow(), 1, 1, 2).setNumberFormat("@");
-  return payload;
 }
 
 function phienBanVaHb() {
-  const v = tab_(TAB_META).getDataRange().getValues();
+  const v = docMetaRows_();
   let ver = "0", hb = null;
   for (const r of v) {
     if (r[0] === "phien_ban") ver = String(r[1]);
@@ -678,7 +714,7 @@ function capNhatThe(id, patch, themLichSu, tacGia) {
   if (!lock.tryLock(10000)) throw new Error("Hệ thống đang bận, thử lại sau vài giây");
   try {
     const sh = tab_(TAB_THE);
-    const c = docThe_(sh, { strictJson: true }).find(x => x.id === id);
+    const c = docThe_(sh, { strictJson: true, onlyId: id })[0];
     if (!c) throw new Error("Không có thẻ " + id);
     if (themLichSu && String(themLichSu).length > MAX_GHI_CHU_LEN) {
       throw new Error("ghi_chu vượt quá giới hạn " + MAX_GHI_CHU_LEN + " ký tự (" + String(themLichSu).length + " ký tự)");
@@ -733,7 +769,7 @@ function themThe(bang, body, tacGia) {
     const sh = tab_(TAB_THE);
     const c = Object.assign({}, body);
     c.id = c.id || (bang + "-" + Utilities.getUuid().slice(0, 8));
-    if (docThe_(sh).some(x => x.id === c.id)) throw new Error("Trùng mã thẻ " + c.id);
+    if (docThe_(sh, { onlyId: c.id }).length > 0) throw new Error("Trùng mã thẻ " + c.id);
     c.bang = bang;
     c.cot = String(c.cot || "nguoi_duyet").trim();
     kiemCotHopLe_(bang, c.cot);
@@ -857,8 +893,11 @@ function idV2_(tienTo) {
 
 function docV2_(ten, cot) {
   const sh = ss_().getSheetByName(ten);
-  if (!sh || sh.getLastRow() < 2) return [];
-  const v = sh.getDataRange().getValues(), h = v[0], out = [];
+  if (!sh) return [];
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return [];
+  const lastCol = Math.min(Math.max(sh.getLastColumn(), cot ? cot.length : 1), 30);
+  const v = sh.getRange(1, 1, lastRow, lastCol).getValues(), h = v[0], out = [];
   for (let i = 1; i < v.length; i++) {
     if (!v[i][0]) continue;
     const o = {};

@@ -44,12 +44,13 @@ Khi bạn làm việc song song với nhiều AI Agent (Claude Code, Antigravity
 | Đường dẫn | Vai trò |
 |---|---|
 | `appscript/chung/du_lieu.gs` | Lớp dữ liệu dùng chung: đọc/ghi thẻ có `LockService`, kiểm tra cột hợp lệ theo bảng, cấu hình rổ động, mốc kỳ, truy nguồn số liệu (`su_kien`, `can_cu`, `so_chot`), hàm `khoiTaoSheetMau()` |
-| `appscript/dong_bo_du_lieu.sh` | Chép `chung/du_lieu.gs` sang `api/` và `ui/`, đồng thời sinh `sheet_id.gs` (đã gitignore) từ `sheet_id.local` |
+| `appscript/dong_bo_du_lieu.sh` | Build bước chuẩn bị trước khi `clasp push`: sinh `api/du_lieu.gs` và `ui/du_lieu.gs` từ nguồn duy nhất `chung/du_lieu.gs` (2 bản sinh ra đã `.gitignore` để không phải chép tay 3 nơi), đồng thời sinh `sheet_id.gs` từ `sheet_id.local` |
 | `appscript/ui/` | Web App Giao diện Kanban (`Index.html`, `kanban_theme.css.html`, `kanban_skill.css.html`, `Code.gs`) |
 | `appscript/api/` | Web App API nhận lệnh JSON `doPost` (`Code.gs`) |
 | `cli/bang_viec.py` | Công cụ dòng lệnh Python 3 thuần (chỉ dùng thư viện chuẩn) kèm bộ nhớ đệm `--offline` |
 | `skill/bang-viec/SKILL.md` | Quy trình mẫu để gắn vào thư mục skills của Claude Code / Antigravity / Codex |
 | `mcp-cloudflare/` | Máy chủ MCP từ xa chạy trên Cloudflare Workers Free tier (7 công cụ chuẩn MCP `2025-06-18`) |
+| `tests/` | Kiểm thử tự động cho Apps Script (`node tests/test_appscript.js`: escape công thức, khóa riêng từng Agent, cắt `lich_su`, bảo vệ JSON hỏng, tick bước chính xác, allowlist `gui_lenh`) và CLI Python (`python3 tests/test_cli.py`: regex tên Agent & quyền `0700`/`0600`) |
 | `AGENTS.md` | Quy tắc mẫu dành cho các AI Agent khi phối hợp qua Bảng việc |
 
 ---
@@ -77,6 +78,9 @@ Khi bạn làm việc song song với nhiều AI Agent (Claude Code, Antigravity
    npm install -g @google/clasp
    clasp login
 
+   # 0) Build lớp dữ liệu dùng chung (chung/du_lieu.gs -> api/ & ui/)
+   ./appscript/dong_bo_du_lieu.sh
+
    # 1) Cấu hình & đẩy dự án API
    cp appscript/api/.clasp.json.example appscript/api/.clasp.json
    # (Mở appscript/api/.clasp.json và dán Script ID của BangViec-API vào)
@@ -90,7 +94,7 @@ Khi bạn làm việc song song với nhiều AI Agent (Claude Code, Antigravity
 
 #### Cách B · Copy-paste thủ công trên trình duyệt (không cần cài Node/`clasp`)
 - Trong **Cài đặt dự án (⚙)** của cả 2 dự án, tích chọn *"Hiển thị tệp kê khai `appsscript.json` trong trình chỉnh sửa"* để dán đúng nội dung `appscript.json` (đảm bảo múi giờ và quyền Web App).
-- Ở dự án **BangViec-API**: tạo các tệp Tập lệnh (`.gs`) gồm `Code`, `du_lieu` (và `sheet_id` nếu dùng `sheet_id.local`) rồi dán nội dung tương ứng từ `appscript/api/`.
+- Ở dự án **BangViec-API**: chạy `./appscript/dong_bo_du_lieu.sh`, sau đó tạo các tệp Tập lệnh (`.gs`) gồm `Code`, `du_lieu` (và `sheet_id` nếu dùng `sheet_id.local`) rồi dán nội dung tương ứng từ `appscript/api/` (hoặc `appscript/chung/du_lieu.gs`).
 - Ở dự án **BangViec-UI**:
   - Tạo các tệp Tập lệnh (`.gs`): `Code`, `du_lieu` (và `sheet_id`).
   - Tạo 3 tệp **HTML** với tên chính xác là **`Index`**, **`kanban_theme.css`**, **`kanban_skill.css`** *(lưu ý: **không** gõ thêm đuôi `.html` khi đặt tên trên trình duyệt để tránh bị biến thành `.css.html.html`; nhớ xóa khung `<!DOCTYPE html>...` mặc định trước khi dán)*.
