@@ -1,0 +1,7 @@
+{
+  "scriptId": "<PASTE_YOUR_API_SCRIPT_ID_HERE>",
+  "rootDir": ".",
+  "scriptExtensions": [".gs", ".js"],
+  "htmlExtensions": [".html"],
+  "jsonExtensions": [".json"]
+}

@@ -1,0 +1,30 @@
+/* kanban_theme.css — token màu Bảng việc (nguồn duy nhất). Chỉ :root, không có selector component.
+   Nghĩa màu cố định: --late đỏ = quá hạn · --soon vàng = sắp hạn / lệch bản · --ok xanh lá = xong · --accent xanh = đang chọn / bản mới nhất.
+   Neon (chế độ Skill): --g-a..g = các nhóm skill, --ag-* = các nơi/agent. */
+:root{
+  color-scheme:dark;
+  --ground:#0d1018; --ground2:#1a1530;
+  --col:rgba(9,12,20,.72); --card:#22252c; --card-hi:#2a2e37; --line:rgba(255,255,255,.09); --line2:rgba(255,255,255,.18);
+  --ink:#eef0f4; --muted:#9aa2b1; --faint:#6c7383; --soft:#c9ced8; --body:#d7dbe3; --esc:#ffd3cc;
+  --accent:#8ab4ff; --accent-soft:rgba(138,180,255,.16); --add:#b9a6ff; --on-accent:#0c1222;
+  --late:#ff8a7a; --late-bg:rgba(240,82,64,.22); --late-tint:rgba(240,82,64,.08);
+  --today:#f59e0b; --today-bg:rgba(245,158,11,.24); --today-ink:#ffd080;
+  --soon:#ffc266; --soon-bg:rgba(245,166,35,.2);
+  --appr-bg:rgba(245,158,11,.2); --appr:#fcd34d;
+  --ok:#6fdc9c; --ok-bg:rgba(52,199,120,.18); --neutral-bg:rgba(255,255,255,.07);
+  --modal:#1b1e25; --field:#12141a; --overlay:rgba(3,5,10,.62);
+  --l1:#5b9cff; --l2:#36d399; --l3:#fbbf24; --l4:#f472b6; --l5:#a78bfa; --l6:#22d3ee; --l7:#fb923c; --l8:#94a3b8; --l9:#e879f9; --l10:#a3e635; --l11:#818cf8; --l12:#2dd4bf;
+  --f-text:"Be Vietnam Pro",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --f-mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  /* neon nhóm skill (A–G) */
+  --g-a:#22d3ee; --g-b:#5b9cff; --g-c:#f472b6; --g-d:#a78bfa; --g-e:#36d399; --g-f:#e879f9; --g-g:#a3e635;
+  /* nơi / agent */
+  --ag-chung:#7dd3fc; --ag-agy:#8ab4ff; --ag-claude:#fb923c; --ag-codex:#2dd4bf; --ag-ds:#f0abfc;
+  /* trạng thái skill */
+  --sk-wip:#94a3b8; --sk-drift:var(--soon);
+  --sk-neutral-bg:rgba(255,255,255,.05); --sk-neutral-bd:rgba(255,255,255,.14);
+  /* workflow: ai làm bước (AI dùng màu agent --ag-*) */
+  --act-may:var(--soft); --act-nguoi:#f8fafc; --act-nguoi-bg:rgba(248,250,252,.08); --act-ngoai:#a8a29e;
+  /* hiệu ứng */
+  --glow-blur:22px; --glow-alpha-sel:62%; --glow-alpha-soft:22%; --chip-bd-alpha:45%;
+}

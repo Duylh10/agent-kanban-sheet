@@ -1,0 +1,18 @@
+name = "agent-kanban-mcp"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "KV"
+id = "<PASTE_YOUR_CLOUDFLARE_KV_NAMESPACE_ID>"
+
+[vars]
+# URL Web App API của Apps Script (nguồn dữ liệu thật duy nhất = Google Sheet)
+APPS_SCRIPT_URL = "<PASTE_YOUR_APPS_SCRIPT_API_WEBAPP_URL>"
+# Thời gian cache đọc toàn bảng tính bằng giây (tự xóa cache ngay sau khi ghi)
+READ_CACHE_SECONDS = "30"
+
+# Đặt 2 khóa bí mật qua Wrangler (không ghi vào file này):
+#   wrangler secret put BV_API_KEY   # giá trị api_key ở tab cau_hinh ô B2
+#   wrangler secret put MCP_TOKEN    # token bảo vệ cổng /mcp

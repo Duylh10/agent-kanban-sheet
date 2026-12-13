@@ -1,0 +1,315 @@
+function jsonOut_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function layApiKey_() {
+  var sh = tab_(TAB_CAU_HINH);
+  var v = sh.getDataRange().getValues();
+  for (var i = 0; i < v.length; i++) {
+    if (String(v[i][0] || "").trim() === "api_key") {
+      return String(v[i][1] || "").trim();
+    }
+  }
+  return "";
+}
+
+function ghiNhatKy_(nguon, action, theId, ketQua) {
+  try {
+    var sh = tab_(TAB_NHAT_KY);
+    var ts = Utilities.formatDate(new Date(), "Asia/Ho_Chi_Minh", "yyyy-MM-dd HH:mm:ss");
+    sh.appendRow([ts, String(nguon || ""), String(action || ""), String(theId || ""), String(ketQua || "")]);
+  } catch (e) {}
+}
+
+function doGet(e) {
+  return jsonOut_({ ok: true });
+}
+
+function doPost(e) {
+  var body = {};
+  try {
+    var raw = e && e.postData && e.postData.contents ? e.postData.contents : "{}";
+    body = JSON.parse(raw);
+  } catch (err) {
+    ghiNhatKy_("", "parse", "", "loi_json");
+    return jsonOut_({ ok: false, loi: "json" });
+  }
+
+  var nguon = String(body.nguon || "api").trim();
+  var action = String(body.action || "").trim();
+  var theId = String(body.the || body.id || "").trim();
+
+  var expectedKey = layApiKey_();
+  var gotKey = String(body.key || "").trim();
+  if (!expectedKey || !gotKey || gotKey !== expectedKey) {
+    ghiNhatKy_(nguon, action, theId, "sai_key");
+    return jsonOut_({ ok: false, loi: "key" });
+  }
+
+  try {
+    if (action === "doc") {
+      var tatCa = docThe_(tab_(TAB_THE)).map(function (c) { delete c._row; return c; });
+      if (theId) {
+        var found = tatCa.find(function (c) { return c.id === theId; });
+        if (!found) {
+          ghiNhatKy_(nguon, action, theId, "khong_tim_thay");
+          return jsonOut_({ ok: false, loi: "khong_tim_thay" });
+        }
+        ghiNhatKy_(nguon, action, theId, "ok");
+        return jsonOut_({ ok: true, the: found, phienBan: phienBan() });
+      }
+      var bang = String(body.bang || BANG_MAC_DINH).trim();
+      var ds = (bang === "all") ? tatCa : tatCa.filter(function (c) { return c.bang === bang; });
+      ghiNhatKy_(nguon, action, bang, "ok:" + ds.length);
+      return jsonOut_({ ok: true, bang: bang, count: ds.length, cards: ds, phienBan: phienBan() });
+    }
+
+    if (action === "ghi") {
+      if (!theId) {
+        ghiNhatKy_(nguon, action, "", "thieu_id");
+        return jsonOut_({ ok: false, loi: "thieu_the" });
+      }
+      var patch = {};
+      var ticks = Array.isArray(body.tick) ? body.tick.map(String) : [];
+      var boTicks = Array.isArray(body.bo_tick) ? body.bo_tick.map(String) : [];
+      if (ticks.length || boTicks.length) {
+        var cur = docThe_(tab_(TAB_THE)).find(function (x) { return x.id === theId; });
+        if (!cur) {
+          ghiNhatKy_(nguon, action, theId, "khong_tim_thay");
+          return jsonOut_({ ok: false, loi: "khong_tim_thay" });
+        }
+        var td = Array.isArray(cur.tien_do) ? cur.tien_do.map(function (x) {
+          var item = Object.assign({}, x);
+          var nhan = String(item.nhan || "");
+          var nhanLow = nhan.toLowerCase();
+          for (var i = 0; i < ticks.length; i++) {
+            var q = ticks[i];
+            if (q && (nhan.indexOf(q) !== -1 || nhanLow.indexOf(q.toLowerCase()) !== -1)) item.xong = true;
+          }
+          for (var j = 0; j < boTicks.length; j++) {
+            var qb = boTicks[j];
+            if (qb && (nhan.indexOf(qb) !== -1 || nhanLow.indexOf(qb.toLowerCase()) !== -1)) item.xong = false;
+          }
+          return item;
+        }) : [];
+        patch.tien_do = td;
+      }
+      if (body.chuyen_cot !== undefined && body.chuyen_cot !== null && String(body.chuyen_cot).trim() !== "") {
+        patch.cot = String(body.chuyen_cot).trim();
+      }
+      if (body.han !== undefined && body.han !== null) {
+        patch.han = String(body.han);
+      }
+      if (body.buoc_tiep !== undefined && body.buoc_tiep !== null) {
+        patch.buoc_tiep = String(body.buoc_tiep);
+      }
+      if (body.giu !== undefined && body.giu !== null) {
+        patch.giu = String(body.giu);
+      }
+      // Rổ: nhận cả body.luong hoặc body.ro để thống nhất giữa them_the và ghi
+      var roVal = (body.luong !== undefined && body.luong !== null) ? body.luong : body.ro;
+      if (roVal !== undefined && roVal !== null && String(roVal).trim() !== "") patch.luong = String(roVal).trim();
+      if (body.ky !== undefined && body.ky !== null) patch.ky = String(body.ky).trim();
+      if (body.loai !== undefined && body.loai !== null) patch.loai = (String(body.loai).trim() === "nen") ? "nen" : "viec";
+      if (body.leo_thang !== undefined && body.leo_thang !== null) {
+        patch.leo_thang = String(body.leo_thang);
+      }
+      if (body.viec !== undefined && body.viec !== null && String(body.viec).trim() !== "") {
+        patch.viec = String(body.viec);
+      }
+      var kiemAnh = function (arr) {
+        return arr.map(function (it) {
+          var s = typeof it === "string" ? it : String((it && (it.data_url || it.src || it.url)) || "");
+          if (/^data:/i.test(s)) throw new Error("hinh_anh chỉ nhận file_id Drive hoặc https://, không nhận data_url");
+          return it;
+        });
+      };
+      if (Array.isArray(body.hinh_anh)) {
+        patch.hinh_anh = kiemAnh(body.hinh_anh);
+      } else if (Array.isArray(body.them_hinh_anh) && body.them_hinh_anh.length) {
+        patch._them_hinh_anh = kiemAnh(body.them_hinh_anh);
+      }
+      if (Array.isArray(body.duong_dan)) {
+        patch.duong_dan = body.duong_dan;
+      }
+      var ghiChu = body.ghi_chu ? String(body.ghi_chu).trim() : "";
+      if (!ghiChu && patch.cot && !ticks.length && !boTicks.length) {
+        ghiChu = "Chuyển cột: " + patch.cot;
+      }
+      if (body.loai_su_kien) patch._loai_su_kien = String(body.loai_su_kien);
+      var updated = capNhatThe(theId, patch, ghiChu, nguon);
+      var canhBaoGhi = updated._warnings || []; delete updated._warnings;
+      ghiNhatKy_(nguon, action, theId, canhBaoGhi.length ? "ok warn:" + canhBaoGhi.join(",") : "ok");
+      return jsonOut_({ ok: true, the: updated, warnings: canhBaoGhi, phienBan: phienBan() });
+    }
+
+    if (action === "them_the") {
+      var bangMoi = String(body.bang || BANG_MAC_DINH).trim();
+      var roMoi = (body.luong !== undefined && body.luong !== null) ? body.luong : (body.ro || "");
+      var cardBody = {
+        viec: body.viec || "",
+        luong: roMoi,
+        cot: body.cot || "nguoi_duyet",
+        han: body.han || "",
+        giu: body.giu || "",
+        buoc_tiep: body.buoc_tiep || "",
+        leo_thang: body.leo_thang || "",
+        nguon: body.nguon_the || ""
+      };
+      if (theId) cardBody.id = theId;
+      if (body.ky !== undefined && body.ky !== null && String(body.ky).trim() !== "") cardBody.ky = String(body.ky).trim();
+      if (body.loai !== undefined && body.loai !== null) cardBody.loai = (String(body.loai).trim() === "nen") ? "nen" : "viec";
+      if (Array.isArray(body.tien_do)) cardBody.tien_do = body.tien_do;
+      if (Array.isArray(body.duong_dan)) cardBody.duong_dan = body.duong_dan;
+      if (Array.isArray(body.hinh_anh)) {
+        cardBody.hinh_anh = body.hinh_anh.map(function (it) {
+          var s = typeof it === "string" ? it : String((it && (it.data_url || it.src || it.url)) || "");
+          if (/^data:/i.test(s)) throw new Error("hinh_anh chỉ nhận file_id Drive hoặc https://, không nhận data_url");
+          return it;
+        });
+      }
+      if (Array.isArray(body.skill)) cardBody.skill = body.skill;
+      if (body.ky_hop) cardBody.ky_hop = String(body.ky_hop);
+      var created = themThe(bangMoi, cardBody, nguon);
+      var canhBaoThem = created._warnings || []; delete created._warnings;
+      ghiNhatKy_(nguon, action, created.id, canhBaoThem.length ? "ok warn:" + canhBaoThem.join(",") : "ok");
+      return jsonOut_({ ok: true, the: created, warnings: canhBaoThem, phienBan: phienBan() });
+    }
+
+    if (action === "heartbeat") {
+      var hb = capNhatHeartbeat({
+        host: String(body.host || "local-worker"),
+        pid: body.pid || 0,
+        busy_skill: String(body.busy_skill || ""),
+        busy_step: String(body.busy_step || ""),
+        input_files: Array.isArray(body.input_files) ? body.input_files.slice(0, 40) : [],
+        note: String(body.note || "")
+      });
+      return jsonOut_({ ok: true, hb: hb, phienBan: phienBan() });
+    }
+
+    if (action === "workflow") {
+      var lenh = String(body.lenh || "chay").trim();
+      var sk = String(body.skill || "").trim();
+      if (lenh === "doc") {
+        var wfData = sk ? layWorkflow_(sk) : layWorkflow_();
+        if (body.log !== false) ghiNhatKy_(nguon, action, sk || "all", "ok");
+        return jsonOut_({ ok: true, workflow: wfData, phienBan: phienBan() });
+      }
+      if (lenh === "luu_mau") {
+        var savedMau = luuMau(body);
+        ghiNhatKy_(nguon, action, sk + ":luu_mau", "ok");
+        return jsonOut_({ ok: true, mau: savedMau });
+      }
+      if (lenh === "lay_mau") {
+        var mauRes = body.id ? layMauChiTiet(body.id) : layMauList(sk);
+        return jsonOut_({ ok: true, mau: mauRes });
+      }
+      var run = capNhatWorkflow(sk, lenh, String(body.buoc || "").trim(), {
+        trang_thai: body.trang_thai || "",
+        buoc_tiep: body.buoc_tiep || "",
+        cho_duyet: !!body.cho_duyet,
+        ket_thuc: !!body.ket_thuc,
+        ghi_chu: body.ghi_chu || "",
+        ghi_chu_tiep: body.ghi_chu_tiep || "",
+        du_lieu: body.du_lieu || null,
+        du_lieu_patch: body.du_lieu_patch || null,
+        clear_cmd: !!body.clear_cmd,
+        log_msg: body.log_msg || "",
+        cmd: body.cmd || "",
+        payload: body.payload || null,
+        mark_done: body.mark_done || null,
+        reset_steps: !!body.reset_steps,
+        the_id: theId
+      }, nguon);
+      ghiNhatKy_(nguon, action, sk + (body.buoc ? ":" + body.buoc : "") + ":" + lenh, "ok");
+      return jsonOut_({ ok: true, run: run, phienBan: phienBan() });
+    }
+
+    if (action === "upload_drive") {
+      var folderSlug = String(body.folder_slug || "default").trim();
+      var fname = String(body.filename || "file.bin").trim();
+      var mimeType = String(body.mime_type || "application/octet-stream").trim();
+      var b64 = String(body.data_b64 || "");
+      if (!b64) return jsonOut_({ ok: false, loi: "thieu_data_b64" });
+      var rootIt = DriveApp.getFoldersByName("AgentKanban_Web_Outputs");
+      var rootFolder = rootIt.hasNext() ? rootIt.next() : DriveApp.createFolder("AgentKanban_Web_Outputs");
+      var subIt = rootFolder.getFoldersByName(folderSlug);
+      var subFolder = subIt.hasNext() ? subIt.next() : rootFolder.createFolder(folderSlug);
+      var bytes = Utilities.base64Decode(b64);
+      var blob = Utilities.newBlob(bytes, mimeType, fname);
+      var f = subFolder.createFile(blob);
+      return jsonOut_({ ok: true, id: f.getId(), name: f.getName(), webViewLink: f.getUrl() });
+    }
+
+    // ===== v2: truy nguồn gốc & tra cứu =====
+    if (action === "su_kien") {
+      var rsk = ghiSuKien({ the_id: theId || body.the_id, ky: body.ky, tac_gia: body.tac_gia || nguon, loai: body.loai, noi_dung: body.noi_dung, can_cu: body.can_cu, so_chot: body.so_chot, thoi_gian: body.thoi_gian, ma_tags: body.ma_tags });
+      ghiNhatKy_(nguon, action, theId, "ok:" + rsk.su_kien.id + (rsk.warnings.length ? " warn:" + rsk.warnings.join(",") : ""));
+      return jsonOut_({ ok: true, su_kien: rsk.su_kien, can_cu_moi: rsk.can_cu_moi, so_chot_moi: rsk.so_chot_moi, warnings: rsk.warnings, phienBan: phienBan() });
+    }
+    if (action === "can_cu") {
+      var rcc = ghiCanCu(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: body.tac_gia || nguon, key: undefined }));
+      ghiNhatKy_(nguon, action, theId, "ok:" + rcc.can_cu.id);
+      return jsonOut_({ ok: true, can_cu: rcc.can_cu });
+    }
+    if (action === "so_chot") {
+      var rsc = ghiSoChot(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: body.tac_gia || nguon, key: undefined }));
+      ghiNhatKy_(nguon, action, theId, "ok:" + rsc.so_chot.id);
+      return jsonOut_({ ok: true, so_chot: rsc.so_chot, replaced_id: rsc.replaced_id, warnings: rsc.warnings });
+    }
+    if (action === "chi_tiet_the") {
+      ghiNhatKy_(nguon, action, theId, "ok");
+      return jsonOut_(Object.assign({ ok: true }, layChiTietThe(theId)));
+    }
+    if (action === "dong_thoi_gian") {
+      ghiNhatKy_(nguon, action, theId || body.ky || "", "ok");
+      return jsonOut_(Object.assign({ ok: true }, dongThoiGian({ the_id: theId, ky: body.ky, loai: body.loai, tac_gia: body.tac_gia, limit: body.limit })));
+    }
+    if (action === "truy_nguon_so") {
+      ghiNhatKy_(nguon, action, String(body.khoa_chuan || body.so_chot_id || ""), "ok");
+      return jsonOut_(Object.assign({ ok: true }, truyNguonSo(String(body.khoa_chuan || body.so_chot_id || ""))));
+    }
+    if (action === "ro_moc") {
+      if (body.buoc !== undefined && body.buoc !== null && body.buoc !== "") {
+        var rm = ghiMoc(String(body.ro || ""), String(body.ky || ""), body.buoc, body.nhan, body.tac_gia || nguon);
+        ghiNhatKy_(nguon, action, rm.ro + "|" + rm.ky, "ok:" + rm.buoc + "/" + rm.tong);
+        return jsonOut_({ ok: true, moc: rm });
+      }
+      ghiNhatKy_(nguon, action, "", "doc");
+      return jsonOut_(Object.assign({ ok: true }, layMoc()));
+    }
+    if (action === "tim") {
+      var rt = timKiem(body.q, body.bang, body.limit);
+      ghiNhatKy_(nguon, action, String(body.q || "").slice(0, 40), "ok:" + (rt.the.length + rt.su_kien.length + rt.can_cu.length + rt.so_chot.length));
+      return jsonOut_(Object.assign({ ok: true }, rt));
+    }
+
+    if (action === "cau_hinh_ro") {
+      var cfg = docCauHinhRo_();
+      var bLoc = String(body.bang || "").trim();
+      var outCfg = bLoc ? { ro: { [bLoc]: cfg.ro[bLoc] || [] }, hopLe: { [bLoc]: cfg.hopLe[bLoc] || [] }, mau: { [bLoc]: cfg.mau[bLoc] || {} }, chuan: cfg.chuan, nguon: cfg.nguon } : cfg;
+      ghiNhatKy_(nguon, action, bLoc, "ok:" + cfg.nguon);
+      return jsonOut_({ ok: true, cau_hinh: outCfg, phienBan: phienBan() });
+    }
+    if (action === "them_ro" || action === "sua_ro") {
+      var kq = action === "them_ro" ? themRo(body, body.tac_gia || nguon) : suaRo(body, body.tac_gia || nguon);
+      ghiNhatKy_(nguon, action, kq.bang + "|" + kq.ro, "ok");
+      return jsonOut_({ ok: true, ro: kq, phienBan: phienBan() });
+    }
+
+    if (action === "clear_cache") {
+      xoaCache_();
+      ghiNhatKy_(nguon, action, "", "ok");
+      return jsonOut_({ ok: true, phienBan: phienBan() });
+    }
+
+    ghiNhatKy_(nguon, action, theId, "action_khong_hop_le");
+    return jsonOut_({ ok: false, loi: "action" });
+  } catch (err2) {
+    ghiNhatKy_(nguon, action, theId, "loi: " + (err2 && err2.message ? err2.message : String(err2)));
+    return jsonOut_({ ok: false, loi: err2 && err2.message ? err2.message : String(err2) });
+  }
+}

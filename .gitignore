@@ -1,0 +1,21 @@
+# Khóa bí mật & cấu hình thực tế (không bao giờ commit)
+.env
+*.env
+.mcp_token
+*token*.txt
+api_key
+sheet_id.local
+appscript/**/sheet_id.gs
+appscript/api/.clasp.json
+appscript/ui/.clasp.json
+mcp-cloudflare/wrangler.toml
+mcp-cloudflare/.wrangler/
+mcp-cloudflare/.dev.vars
+
+# Bản sao & hệ điều hành
+*.bak*
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+node_modules/
