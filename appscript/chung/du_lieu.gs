@@ -19,6 +19,62 @@ const RO_HOP_LE = {
   du_an: ["Sản phẩm A", "Đào tạo nội bộ", "Tài liệu & Quy trình", "Thử nghiệm / R&D"]
 };
 const COT_JSON = { skill: 1, duong_dan: 1, tien_do: 1, lich_su: 1, hinh_anh: 1 };
+const MAX_GHI_CHU_LEN = 2000;
+const MAX_LICH_SU_CHARS = 40000;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+
+/** Danh sách lệnh workflow gui_lenh được phép đẩy vào hàng đợi worker (có thể cấu hình thêm qua Script Properties khóa WORKFLOW_CMD_ALLOWLIST, phân tách dấu phẩy). */
+const DEFAULT_WF_CMD_ALLOWLIST = ["run_step", "retry_step", "approve_gate", "revise_step", "finalize"];
+
+function layWfCmdAllowlist_() {
+  const map = {};
+  DEFAULT_WF_CMD_ALLOWLIST.forEach(c => { map[c] = 1; });
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty("WORKFLOW_CMD_ALLOWLIST");
+    if (raw) {
+      raw.split(",").map(s => s.trim()).filter(Boolean).forEach(c => { map[c] = 1; });
+    }
+  } catch (e) {}
+  return map;
+}
+
+function kiemWfCmdHopLe_(cmd, allowMapOpt) {
+  const c = String(cmd || "").trim();
+  if (!c) throw new Error("gui_lenh thiếu tên lệnh cmd");
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(c)) throw new Error("Tên lệnh cmd không hợp lệ");
+  const allow = allowMapOpt || layWfCmdAllowlist_();
+  if (!allow[c]) {
+    throw new Error("Lệnh workflow '" + c + "' không nằm trong danh sách cho phép (WORKFLOW_CMD_ALLOWLIST)");
+  }
+  return c;
+}
+
+/** Cắt mảng lich_su giữ các dòng mới nhất sao cho tổng kích thước JSON luôn dưới ~40.000 ký tự (dưới trần 50.000 ký tự/ô của Sheet). */
+function catLichSuTheoDungLuong_(ls, maxChars) {
+  const limit = maxChars || MAX_LICH_SU_CHARS;
+  let arr = Array.isArray(ls) ? ls.slice(-120) : [];
+  while (arr.length > 1 && JSON.stringify(arr).length > limit) {
+    arr.shift();
+  }
+  if (arr.length === 1 && JSON.stringify(arr).length > limit) {
+    const one = Object.assign({}, arr[0]);
+    const budget = Math.max(200, limit - 120);
+    one.text = String(one.text || "").slice(0, budget);
+    arr = [one];
+  }
+  return arr;
+}
+
+/** Chống formula injection khi ghi dữ liệu do người dùng / agent gửi vào Google Sheet. */
+function escapeSheetCell_(val, maxLen) {
+  if (val === undefined || val === null) return "";
+  let s = String(val);
+  if (maxLen && maxLen > 0 && s.length > maxLen) s = s.slice(0, maxLen);
+  if (/^[\s]*[=+\-@]/.test(s) || /^[\t\r\n]/.test(s)) {
+    return "'" + s;
+  }
+  return s;
+}
 
 function laySheetId_() {
   const localId = (typeof LOCAL_SHEET_ID === "string" && LOCAL_SHEET_ID.trim()) ? LOCAL_SHEET_ID.trim() : "";
@@ -52,20 +108,25 @@ function khoiTaoSheetMau() {
     const ts = String(Date.now());
     shMeta.getRange(2, 1, 2, 2).setNumberFormat("@").setValues([["phien_ban", ts], ["ver_the", ts]]);
   }
-  const shCfg = ensureTab(TAB_CAU_HINH, ["khoa", "gia_tri"]);
-  if (shCfg.getLastRow() < 2) {
-    const randomKey = "bv_" + Utilities.getUuid().replace(/-/g, "");
-    shCfg.getRange(2, 1, 1, 2).setNumberFormat("@").setValues([["api_key", randomKey]]);
-  }
+  ensureTab(TAB_CAU_HINH, ["khoa", "gia_tri"]);
   ensureTab(TAB_NHAT_KY, ["thoi_gian", "nguon", "action", "doi_tuong", "ket_qua"]);
   tabCauHinhRo_();
+  // Khởi tạo sẵn map khóa riêng cho từng agent trong Script Properties nếu chưa có (không lưu khóa trong Sheet)
+  const sp = PropertiesService.getScriptProperties();
+  if (!sp.getProperty("AGENT_API_KEYS") && !Object.keys(sp.getProperties()).some(k => k.indexOf("API_KEY_") === 0)) {
+    const sampleKeys = {};
+    ["claude", "agy", "codex", "mcp"].forEach(function (ag) {
+      sampleKeys["bv_" + ag + "_" + Utilities.getUuid().replace(/-/g, "")] = ag;
+    });
+    sp.setProperty("AGENT_API_KEYS", JSON.stringify(sampleKeys));
+  }
   ["Sheet1", "Trang tính1"].forEach(function (defName) {
     const defSh = ss.getSheetByName(defName);
     if (defSh && defSh.getLastRow() === 0 && ss.getSheets().length > 1) {
       try { ss.deleteSheet(defSh); } catch (e) {}
     }
   });
-  return "Đã khởi tạo xong các tab chuẩn trên Google Sheet.";
+  return "Đã khởi tạo xong các tab chuẩn trên Google Sheet và sinh AGENT_API_KEYS trong Script Properties (xem Cài đặt dự án -> Thuộc tính tập lệnh).";
 }
 
 function kiemCotHopLe_(bang, cot) {
@@ -76,31 +137,75 @@ function kiemCotHopLe_(bang, cot) {
   }
 }
 
-function docThe_(sh) {
-  const v = sh.getDataRange().getValues();
+function docThe_(sh, opts) {
+  const strictJson = !!(opts && opts.strictJson);
+  const onlyId = opts && opts.onlyId ? String(opts.onlyId).trim() : "";
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return [];
+  const lastCol = Math.min(Math.max(sh.getLastColumn(), COT_THE.length), 30);
+
+  let v;
+  let rowOffset = 0;
+  if (onlyId) {
+    // Chỉ đọc cột A (id) để định vị đúng dòng cần tìm, tránh kéo toàn bộ bảng
+    const idCol = sh.getRange(2, 1, lastRow - 1, 1).getValues();
+    let hitRow = -1;
+    for (let i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0] || "").trim() === onlyId) { hitRow = i + 2; break; }
+    }
+    if (hitRow === -1) return [];
+    const header = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+    const rowData = sh.getRange(hitRow, 1, 1, lastCol).getValues()[0];
+    v = [header, rowData];
+    rowOffset = hitRow - 2;
+  } else {
+    v = sh.getRange(1, 1, lastRow, lastCol).getValues();
+  }
+
   const h = v[0];
   const out = [];
   for (let i = 1; i < v.length; i++) {
     if (!v[i][0]) continue;
-    const c = { _row: i + 1 };
+    const realRow = i + 1 + rowOffset;
+    const c = { _row: realRow };
+    const badCols = [];
     h.forEach((k, j) => {
       let x = v[i][j];
       if (x === "" || x === null) return;
       if (x instanceof Date) x = Utilities.formatDate(x, "Asia/Ho_Chi_Minh", "yyyy-MM-dd");
-      if (COT_JSON[k]) { try { x = JSON.parse(x); } catch (e) { return; } }
+      if (COT_JSON[k]) {
+        try {
+          x = JSON.parse(x);
+        } catch (e) {
+          badCols.push(k);
+          if (strictJson) {
+            throw new Error("Dữ liệu JSON bị hỏng ở thẻ '" + String(v[i][0]) + "' (dòng " + realRow + ", cột '" + k + "'). Từ chối ghi đè để bảo vệ dữ liệu gốc.");
+          }
+          return;
+        }
+      }
       c[k] = (k === "han" || k === "ky_hop") ? String(x) : x;
     });
+    if (badCols.length) c._corrupt_json_cols = badCols;
     out.push(c);
   }
   return out;
 }
 
 function ghiDong_(sh, row, c) {
+  if (c && Array.isArray(c._corrupt_json_cols) && c._corrupt_json_cols.length) {
+    throw new Error("Thẻ '" + c.id + "' có cột JSON hỏng (" + c._corrupt_json_cols.join(", ") + "); không ghi đè thành rỗng.");
+  }
   damBaoCotThe_(sh);
   const vals = COT_THE.map(k => {
     const x = c[k];
     if (x === undefined || x === null) return "";
-    return COT_JSON[k] ? JSON.stringify(x) : String(x);
+    if (COT_JSON[k]) {
+      const s = JSON.stringify(x);
+      if (s.length > 49500) throw new Error("Cột JSON '" + k + "' vượt giới hạn an toàn 49.500 ký tự của một ô Google Sheet");
+      return s;
+    }
+    return escapeSheetCell_(x);
   });
   sh.getRange(row, 1, 1, COT_THE.length).setNumberFormat("@").setValues([vals]);
 }
@@ -134,15 +239,22 @@ function xoaCache_(ver) {
   } catch (e) {}
 }
 
+function docMetaRows_() {
+  const m = tab_(TAB_META);
+  const lastRow = m.getLastRow();
+  if (lastRow < 1) return [];
+  return m.getRange(1, 1, lastRow, 2).getValues();
+}
+
 function phienBan() {
-  const v = tab_(TAB_META).getDataRange().getValues();
+  const v = docMetaRows_();
   for (const r of v) if (r[0] === "phien_ban") return String(r[1]);
   return "0";
 }
 
 function docHeartbeat_() {
   try {
-    const v = tab_(TAB_META).getDataRange().getValues();
+    const v = docMetaRows_();
     for (const r of v) {
       if (r[0] === "worker_heartbeat" && r[1]) {
         return JSON.parse(String(r[1]));
@@ -153,23 +265,30 @@ function docHeartbeat_() {
 }
 
 function capNhatHeartbeat(hb) {
-  const m = tab_(TAB_META);
-  const v = m.getDataRange().getValues();
-  const payload = Object.assign({}, hb || {}, { ts: new Date().toISOString() });
-  const raw = JSON.stringify(payload);
-  for (let i = 0; i < v.length; i++) {
-    if (v[i][0] === "worker_heartbeat") {
-      m.getRange(i + 1, 2).setNumberFormat("@").setValue(raw);
-      return payload;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error("Hệ thống đang bận, thử lại sau vài giây");
+  try {
+    const m = tab_(TAB_META);
+    const lastRow = Math.max(m.getLastRow(), 1);
+    const v = m.getRange(1, 1, lastRow, 2).getValues();
+    const payload = Object.assign({}, hb || {}, { ts: new Date().toISOString() });
+    const raw = JSON.stringify(payload);
+    for (let i = 0; i < v.length; i++) {
+      if (v[i][0] === "worker_heartbeat") {
+        m.getRange(i + 1, 2).setNumberFormat("@").setValue(raw);
+        return payload;
+      }
     }
+    m.appendRow(["worker_heartbeat", raw]);
+    m.getRange(m.getLastRow(), 1, 1, 2).setNumberFormat("@");
+    return payload;
+  } finally {
+    lock.releaseLock();
   }
-  m.appendRow(["worker_heartbeat", raw]);
-  m.getRange(m.getLastRow(), 1, 1, 2).setNumberFormat("@");
-  return payload;
 }
 
 function phienBanVaHb() {
-  const v = tab_(TAB_META).getDataRange().getValues();
+  const v = docMetaRows_();
   let ver = "0", hb = null;
   for (const r of v) {
     if (r[0] === "phien_ban") ver = String(r[1]);
@@ -331,6 +450,7 @@ function capNhatWorkflow(skill, lenh, buocMa, opts, tacGia) {
       }
       run.cac_buoc = steps;
     } else if (lenh === "gui_lenh") {
+      const validCmd = kiemWfCmdHopLe_(opts.cmd);
       if (!run.bat_dau || run.trang_thai === "xong" || run.trang_thai === "loi" || run.trang_thai === "cho" || opts.reset_steps) {
         run.bat_dau = nowIso;
         steps = {};
@@ -353,7 +473,7 @@ function capNhatWorkflow(skill, lenh, buocMa, opts, tacGia) {
       run.cac_buoc = steps;
       duLieu.pending_cmd = {
         id: Utilities.getUuid().slice(0, 8),
-        cmd: String(opts.cmd || ""),
+        cmd: validCmd,
         buoc: String(buocMa || ""),
         payload: opts.payload || {},
         at: nowIso
@@ -415,7 +535,17 @@ function capNhatWorkflow(skill, lenh, buocMa, opts, tacGia) {
       run.du_lieu = JSON.parse(duLieuStr);
     }
 
-    const rowVals = [run.skill, run.trang_thai, run.buoc_hien_tai, run.bat_dau, run.cap_nhat, JSON.stringify(run.cac_buoc || {}), run.the_id || "", run.nguon || "", duLieuStr];
+    const rowVals = [
+      escapeSheetCell_(run.skill, 200),
+      escapeSheetCell_(run.trang_thai, 60),
+      escapeSheetCell_(run.buoc_hien_tai, 60),
+      escapeSheetCell_(run.bat_dau, 60),
+      escapeSheetCell_(run.cap_nhat, 60),
+      JSON.stringify(run.cac_buoc || {}),
+      escapeSheetCell_(run.the_id || "", 200),
+      escapeSheetCell_(run.nguon || "", 120),
+      duLieuStr
+    ];
     sh.getRange(rowIdx, 1, 1, 9).setNumberFormat("@").setValues([rowVals]);
     tangPhienBan_();
     return run;
@@ -513,7 +643,18 @@ function luuMau(body) {
         break;
       }
     }
-    const vals = [id, ten, skill, slug, taoLuc, String(tongMs), cacBuocStr, dlStr, skStr, body.an ? "1" : ""];
+    const vals = [
+      escapeSheetCell_(id, 120),
+      escapeSheetCell_(ten, 300),
+      escapeSheetCell_(skill, 200),
+      escapeSheetCell_(slug, 200),
+      escapeSheetCell_(taoLuc, 60),
+      String(tongMs),
+      cacBuocStr,
+      dlStr,
+      skStr,
+      body.an ? "1" : ""
+    ];
     sh.getRange(rowIdx, 1, 1, 10).setNumberFormat("@").setValues([vals]);
     return { id: id, ten: ten, skill: skill, slug: slug, tao_luc: taoLuc, tong_ms: tongMs };
   } finally { lock.releaseLock(); }
@@ -573,8 +714,11 @@ function capNhatThe(id, patch, themLichSu, tacGia) {
   if (!lock.tryLock(10000)) throw new Error("Hệ thống đang bận, thử lại sau vài giây");
   try {
     const sh = tab_(TAB_THE);
-    const c = docThe_(sh).find(x => x.id === id);
+    const c = docThe_(sh, { strictJson: true, onlyId: id })[0];
     if (!c) throw new Error("Không có thẻ " + id);
+    if (themLichSu && String(themLichSu).length > MAX_GHI_CHU_LEN) {
+      throw new Error("ghi_chu vượt quá giới hạn " + MAX_GHI_CHU_LEN + " ký tự (" + String(themLichSu).length + " ký tự)");
+    }
     if (patch && patch.cot !== undefined && patch.cot !== null && String(patch.cot).trim() !== "") {
       kiemCotHopLe_(c.bang, String(patch.cot).trim());
     }
@@ -594,9 +738,9 @@ function capNhatThe(id, patch, themLichSu, tacGia) {
       c.hinh_anh = oldImgs;
     }
     if (themLichSu) {
-      const ls = Array.isArray(c.lich_su) ? c.lich_su : [];
-      ls.push({ at: stamp_(), text: (tacGia ? "[" + tacGia + "] " : "") + themLichSu });
-      c.lich_su = ls.slice(-60);
+      const ls = Array.isArray(c.lich_su) ? c.lich_su.slice() : [];
+      ls.push({ at: stamp_(), text: (tacGia ? "[" + tacGia + "] " : "") + String(themLichSu).slice(0, MAX_GHI_CHU_LEN) });
+      c.lich_su = catLichSuTheoDungLuong_(ls, MAX_LICH_SU_CHARS);
     }
     c.cap_nhat = new Date().toISOString();
     if (!c.ky) c.ky = trichKy_([c.viec, c.luong, c.buoc_tiep].join(" "));
@@ -625,7 +769,7 @@ function themThe(bang, body, tacGia) {
     const sh = tab_(TAB_THE);
     const c = Object.assign({}, body);
     c.id = c.id || (bang + "-" + Utilities.getUuid().slice(0, 8));
-    if (docThe_(sh).some(x => x.id === c.id)) throw new Error("Trùng mã thẻ " + c.id);
+    if (docThe_(sh, { onlyId: c.id }).length > 0) throw new Error("Trùng mã thẻ " + c.id);
     c.bang = bang;
     c.cot = String(c.cot || "nguoi_duyet").trim();
     kiemCotHopLe_(bang, c.cot);
@@ -727,7 +871,14 @@ function tangPhienBanThe_() {
 function ghiLoiV2_(nguon, ham, theId, e) {
   try {
     const ts = Utilities.formatDate(new Date(), "Asia/Ho_Chi_Minh", "yyyy-MM-dd HH:mm:ss");
-    tab_(TAB_NHAT_KY).appendRow([ts, String(nguon || ""), "v2_su_kien_loi", String(theId || ""), String(ham) + ": " + String(e && e.message ? e.message : e).slice(0, 400)]);
+    const msg = String(ham) + ": " + String(e && e.message ? e.message : e);
+    tab_(TAB_NHAT_KY).appendRow([
+      ts,
+      escapeSheetCell_(nguon || "", 500),
+      "v2_su_kien_loi",
+      escapeSheetCell_(theId || "", 500),
+      escapeSheetCell_(msg, 500)
+    ]);
   } catch (x) {}
 }
 
@@ -742,8 +893,11 @@ function idV2_(tienTo) {
 
 function docV2_(ten, cot) {
   const sh = ss_().getSheetByName(ten);
-  if (!sh || sh.getLastRow() < 2) return [];
-  const v = sh.getDataRange().getValues(), h = v[0], out = [];
+  if (!sh) return [];
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return [];
+  const lastCol = Math.min(Math.max(sh.getLastColumn(), cot ? cot.length : 1), 30);
+  const v = sh.getRange(1, 1, lastRow, lastCol).getValues(), h = v[0], out = [];
   for (let i = 1; i < v.length; i++) {
     if (!v[i][0]) continue;
     const o = {};
@@ -765,7 +919,7 @@ function themDongV2_(ten, cot, rows) {
   const vals = rows.map(o => cot.map(k => {
     const x = o[k];
     if (x === undefined || x === null) return "";
-    return JSON_V2[k] ? JSON.stringify(x) : String(x);
+    return JSON_V2[k] ? JSON.stringify(x) : escapeSheetCell_(x);
   }));
   sh.getRange(sh.getLastRow() + 1, 1, vals.length, cot.length).setNumberFormat("@").setValues(vals);
 }
@@ -968,7 +1122,14 @@ function ghiMoc(ro, ky, buoc, nhan, tacGia) {
     const v = sh.getDataRange().getValues();
     let row = sh.getLastRow() + 1;
     for (let i = 1; i < v.length; i++) if (String(v[i][0]) === ro && String(v[i][1]) === String(ky || "")) { row = i + 1; break; }
-    const vals = [ro, String(ky || ""), String(n), String(nhan || MC[ro][n - 1]).slice(0, 60), new Date().toISOString(), String(tacGia || "")];
+    const vals = [
+      escapeSheetCell_(ro, 120),
+      escapeSheetCell_(ky || "", 60),
+      String(n),
+      escapeSheetCell_(String(nhan || MC[ro][n - 1]).slice(0, 60), 60),
+      new Date().toISOString(),
+      escapeSheetCell_(tacGia || "", 120)
+    ];
     sh.getRange(row, 1, 1, COT_MOC.length).setNumberFormat("@").setValues([vals]);
     try { ghiSuKienNoLock_({ the_id: "", ky: ky, tac_gia: tacGia, loai: "viec_lam", noi_dung: "Mốc rổ " + ro + (ky ? " " + ky : "") + ": bước " + n + "/" + MC[ro].length + " — " + vals[3] }); } catch (e) { ghiLoiV2_(tacGia, "ghiMoc", ro, e); }
     return { ro: ro, ky: String(ky || ""), buoc: n, tong: MC[ro].length, nhan: vals[3] };
@@ -1075,7 +1236,8 @@ function ghiRo_(body, tacGia, laThem) {
     if (cu[5]) for (let i = 1; i < v.length; i++)
       if (String(v[i][1]) === ten && String(v[i][0]) !== bang && String(v[i][5] || "") && String(v[i][5]) !== cu[5])
         throw new Error("Rổ cùng tên ở bảng " + v[i][0] + " đang có mốc khác (tab ro_moc chưa tách theo bảng)");
-    sh.getRange(row > 0 ? row : sh.getLastRow() + 1, 1, 1, COT_CAU_HINH_RO.length).setNumberFormat("@").setValues([cu]);
+    const safeCu = cu.map((val, idx) => (idx === 5 ? String(val || "") : escapeSheetCell_(val)));
+    sh.getRange(row > 0 ? row : sh.getLastRow() + 1, 1, 1, COT_CAU_HINH_RO.length).setNumberFormat("@").setValues([safeCu]);
     CFG_RO_MEMO_ = null;
     tangPhienBan_();
     try { ghiSuKienNoLock_({ the_id: "", ky: "", tac_gia: tacGia || "api", loai: "viec_lam", noi_dung: (laThem ? "Thêm" : "Sửa") + " rổ " + bang + " / " + ten }); }

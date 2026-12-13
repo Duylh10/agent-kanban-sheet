@@ -30,10 +30,13 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+AGENT_NAME_RE = re.compile(r"^[a-z0-9_-]+$")
 
 HOME = Path.home()
 CFG_DIR = HOME / ".config/bang_viec"
@@ -60,6 +63,38 @@ COT_TEN = {
 def die(msg: str, code: int = 1) -> None:
     print(f"LỖI: {msg}", file=sys.stderr)
     sys.exit(code)
+
+
+def validate_agent_name(agent: str) -> str:
+    s = (agent or "").strip()
+    if not AGENT_NAME_RE.fullmatch(s):
+        die(f"tên --agent không hợp lệ ('{agent}'): chỉ cho phép chữ thường, số, gạch dưới, gạch nối [a-z0-9_-]+")
+    return s
+
+
+def ensure_state_dir(state_dir: Path | None = None) -> Path:
+    d = state_dir or STATE
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def write_private_file(path: Path, content: str, append: bool = False) -> None:
+    ensure_state_dir(path.parent)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    with os.fdopen(fd, "a" if append else "w", encoding="utf-8") as f:
+        f.write(content)
 
 
 def api_url() -> str:
@@ -153,11 +188,11 @@ def last_hist(c: dict, n: int = 3) -> list[dict]:
 
 
 def save_snapshot(cards: list[dict]) -> None:
-    STATE.mkdir(parents=True, exist_ok=True)
+    ensure_state_dir()
     now = dt.datetime.now().isoformat(timespec="seconds")
-    SNAP.write_text(
+    write_private_file(
+        SNAP,
         json.dumps({"luc": now, "the": cards}, ensure_ascii=False, indent=1),
-        encoding="utf-8",
     )
     lines = [
         f"# Bảng việc — snapshot {now}",
@@ -185,7 +220,7 @@ def save_snapshot(cards: list[dict]) -> None:
             for h in last_hist(c, 2):
                 lines.append(f"  - {h.get('at','')}: {str(h.get('text',''))[:300]}")
         lines.append("")
-    SNAP_MD.write_text("\n".join(lines), encoding="utf-8")
+    write_private_file(SNAP_MD, "\n".join(lines))
 
 
 def show_card(c: dict, full: bool = False) -> None:
@@ -205,12 +240,14 @@ def show_card(c: dict, full: bool = False) -> None:
 
 
 def seen_file(agent: str) -> Path:
-    return STATE / f"da_xem_{agent}.txt"
+    safe = validate_agent_name(agent)
+    return STATE / f"da_xem_{safe}.txt"
 
 
 def cmd_moi(a) -> None:
+    safe_agent = validate_agent_name(a.agent)
     cards = load_all(a.offline)
-    sf = seen_file(a.agent)
+    sf = seen_file(safe_agent)
     since = a.tu or (sf.read_text(encoding="utf-8").strip() if sf.exists() else "")
     news = [c for c in cards if str(c.get("cap_nhat", "")) > since] if since else cards
     news.sort(key=lambda c: str(c.get("cap_nhat", "")))
@@ -219,14 +256,13 @@ def cmd_moi(a) -> None:
         print()
         show_card(c)
     if not a.offline and not a.tu:
-        STATE.mkdir(parents=True, exist_ok=True)
         max_ts = max((str(c.get("cap_nhat", "")) for c in cards), default="")
         now_utc = (
             dt.datetime.now(dt.timezone.utc)
             .isoformat(timespec="milliseconds")
             .replace("+00:00", "Z")
         )
-        sf.write_text(max_ts or now_utc, encoding="utf-8")
+        write_private_file(sf, max_ts or now_utc)
 
 
 def cmd_doc(a) -> None:
@@ -284,21 +320,22 @@ def write(action: str, a, **body) -> None:
         die(f"lệnh '{action}' cần kết nối mạng (không hỗ trợ --offline)")
     if not a.agent or a.agent in ("bot",):
         die("lệnh ghi cần --agent <tên> (claude/agy/codex/...) để biết tác giả cập nhật")
-    out = call(action, agent=a.agent, **body)
-    STATE.mkdir(parents=True, exist_ok=True)
-    with LOG.open("a", encoding="utf-8") as f:
-        f.write(
-            json.dumps(
-                {
-                    "luc": dt.datetime.now().isoformat(timespec="seconds"),
-                    "agent": a.agent,
-                    "action": action,
-                    **{k: v for k, v in body.items() if v is not None},
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
+    safe_agent = validate_agent_name(a.agent)
+    out = call(action, agent=safe_agent, **body)
+    write_private_file(
+        LOG,
+        json.dumps(
+            {
+                "luc": dt.datetime.now().isoformat(timespec="seconds"),
+                "agent": safe_agent,
+                "action": action,
+                **{k: v for k, v in body.items() if v is not None},
+            },
+            ensure_ascii=False,
         )
+        + "\n",
+        append=True,
+    )
     load_all()
     c = out.get("the") if isinstance(out.get("the"), dict) else None
     print("Đã ghi." if out.get("ok", True) else out)
@@ -380,7 +417,8 @@ def cmd_moc(a) -> None:
         return
     if not a.agent:
         die("ghi mốc cần --agent")
-    r = call("ro_moc", agent=a.agent, ro=a.ro, ky=a.ky or "", buoc=a.buoc, nhan=a.nhan)
+    safe_agent = validate_agent_name(a.agent)
+    r = call("ro_moc", agent=safe_agent, ro=a.ro, ky=a.ky or "", buoc=a.buoc, nhan=a.nhan)
     print("Đã ghi mốc:", r.get("moc"))
 
 
@@ -403,6 +441,7 @@ def cmd_ro(a) -> None:
         return
     if not a.agent:
         die("thêm/sửa rổ cần --agent")
+    safe_agent = validate_agent_name(a.agent)
     if not a.bang:
         die("thêm/sửa rổ cần --bang")
     moc = None
@@ -414,8 +453,8 @@ def cmd_ro(a) -> None:
         )
     r = call(
         "them_ro" if a.them else "sua_ro",
-        agent=a.agent,
-        tac_gia=a.agent,
+        agent=safe_agent,
+        tac_gia=safe_agent,
         bang=a.bang,
         ro=ten,
         thu_tu=a.thu_tu,

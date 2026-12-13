@@ -6,6 +6,8 @@
 api_key
 sheet_id.local
 appscript/**/sheet_id.gs
+appscript/api/du_lieu.gs
+appscript/ui/du_lieu.gs
 appscript/api/.clasp.json
 appscript/ui/.clasp.json
 mcp-cloudflare/wrangler.toml

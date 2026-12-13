@@ -4,23 +4,82 @@ function jsonOut_(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-function layApiKey_() {
-  var sh = tab_(TAB_CAU_HINH);
-  var v = sh.getDataRange().getValues();
-  for (var i = 0; i < v.length; i++) {
-    if (String(v[i][0] || "").trim() === "api_key") {
-      return String(v[i][1] || "").trim();
+/**
+ * Xác thực khóa API theo từng Agent từ Script Properties (KHÔNG đọc khóa từ tab cau_hinh!B2).
+ * Hỗ trợ 2 cách khai báo trong Script Properties của dự án BangViec-API:
+ *   1) Khóa AGENT_API_KEYS chứa JSON map: {"<key_rieng_1>": "claude", "<key_rieng_2>": "agy", ...}
+ *   2) Các khóa lẻ API_KEY_<AGENT> = "<key_rieng>", ví dụ API_KEY_CLAUDE -> agent "claude"
+ * Trả về tên agent đã xác thực (lowercase), hoặc "" nếu khóa không hợp lệ.
+ */
+function timAgentTheoApiKey_(gotKey, propsObjOpt) {
+  var k = String(gotKey || "").trim();
+  if (!k) return "";
+  var props = propsObjOpt || PropertiesService.getScriptProperties().getProperties();
+  if (props && props.AGENT_API_KEYS) {
+    try {
+      var map = JSON.parse(String(props.AGENT_API_KEYS));
+      if (map && typeof map === "object" && Object.prototype.hasOwnProperty.call(map, k)) {
+        var name = String(map[k] || "").trim().toLowerCase();
+        if (/^[a-z0-9_-]{1,32}$/.test(name)) return name;
+      }
+    } catch (e) {}
+  }
+  if (props) {
+    var keys = Object.keys(props);
+    for (var i = 0; i < keys.length; i++) {
+      var pk = keys[i];
+      if (pk.indexOf("API_KEY_") === 0) {
+        var expected = String(props[pk] || "").trim();
+        if (expected && expected === k) {
+          var ag = pk.slice("API_KEY_".length).trim().toLowerCase();
+          if (/^[a-z0-9_-]{1,32}$/.test(ag)) return ag;
+        }
+      }
     }
   }
   return "";
 }
 
 function ghiNhatKy_(nguon, action, theId, ketQua) {
+  var lock = LockService.getScriptLock();
+  var locked = false;
   try {
+    locked = lock.tryLock(5000);
+    if (!locked) return;
     var sh = tab_(TAB_NHAT_KY);
     var ts = Utilities.formatDate(new Date(), "Asia/Ho_Chi_Minh", "yyyy-MM-dd HH:mm:ss");
-    sh.appendRow([ts, String(nguon || ""), String(action || ""), String(theId || ""), String(ketQua || "")]);
-  } catch (e) {}
+    var row = [
+      ts,
+      escapeSheetCell_(nguon || "", 500),
+      escapeSheetCell_(action || "", 500),
+      escapeSheetCell_(theId || "", 500),
+      escapeSheetCell_(ketQua || "", 500)
+    ];
+    sh.appendRow(row);
+  } catch (e) {
+  } finally {
+    if (locked) {
+      try { lock.releaseLock(); } catch (e2) {}
+    }
+  }
+}
+
+/** So khớp chính xác bước tiến độ theo id (nếu có) hoặc toàn chuỗi nhãn (không khớp chuỗi con để tránh "Bước 1" tick nhầm "Bước 10"). */
+function capNhatTienDoChinhXac_(tienDo, ticks, boTicks) {
+  if (!Array.isArray(tienDo)) return [];
+  var norm = function (s) { return String(s === undefined || s === null ? "" : s).trim().toLowerCase(); };
+  var tickSet = {};
+  var boSet = {};
+  (Array.isArray(ticks) ? ticks : []).forEach(function (q) { var k = norm(q); if (k) tickSet[k] = 1; });
+  (Array.isArray(boTicks) ? boTicks : []).forEach(function (q) { var k = norm(q); if (k) boSet[k] = 1; });
+  return tienDo.map(function (x) {
+    var item = Object.assign({}, x);
+    var idKey = item.id !== undefined && item.id !== null ? norm(item.id) : "";
+    var nhanKey = norm(item.nhan || "");
+    if ((idKey && tickSet[idKey]) || (nhanKey && tickSet[nhanKey])) item.xong = true;
+    if ((idKey && boSet[idKey]) || (nhanKey && boSet[nhanKey])) item.xong = false;
+    return item;
+  });
 }
 
 function doGet(e) {
@@ -33,36 +92,33 @@ function doPost(e) {
     var raw = e && e.postData && e.postData.contents ? e.postData.contents : "{}";
     body = JSON.parse(raw);
   } catch (err) {
-    ghiNhatKy_("", "parse", "", "loi_json");
+    // Không ghi vào Sheet trước khi xác thực khóa để chống spam và formula injection từ bên ngoài.
     return jsonOut_({ ok: false, loi: "json" });
   }
 
-  var nguon = String(body.nguon || "api").trim();
   var action = String(body.action || "").trim();
   var theId = String(body.the || body.id || "").trim();
 
-  var expectedKey = layApiKey_();
-  var gotKey = String(body.key || "").trim();
-  if (!expectedKey || !gotKey || gotKey !== expectedKey) {
-    ghiNhatKy_(nguon, action, theId, "sai_key");
+  var nguon = timAgentTheoApiKey_(body.key);
+  if (!nguon) {
+    // Chỉ trả lỗi xác thực, tuyệt đối không ghi Sheet khi khóa chưa hợp lệ.
     return jsonOut_({ ok: false, loi: "key" });
   }
+  // Máy chủ tự gán nguon theo khóa đã xác thực, bỏ qua body.nguon / body.tac_gia do client tự khai.
 
   try {
     if (action === "doc") {
-      var tatCa = docThe_(tab_(TAB_THE)).map(function (c) { delete c._row; return c; });
       if (theId) {
-        var found = tatCa.find(function (c) { return c.id === theId; });
+        var found = docThe_(tab_(TAB_THE), { onlyId: theId }).map(function (c) { delete c._row; return c; })[0];
         if (!found) {
           ghiNhatKy_(nguon, action, theId, "khong_tim_thay");
           return jsonOut_({ ok: false, loi: "khong_tim_thay" });
         }
-        ghiNhatKy_(nguon, action, theId, "ok");
         return jsonOut_({ ok: true, the: found, phienBan: phienBan() });
       }
+      var tatCa = docThe_(tab_(TAB_THE)).map(function (c) { delete c._row; return c; });
       var bang = String(body.bang || BANG_MAC_DINH).trim();
       var ds = (bang === "all") ? tatCa : tatCa.filter(function (c) { return c.bang === bang; });
-      ghiNhatKy_(nguon, action, bang, "ok:" + ds.length);
       return jsonOut_({ ok: true, bang: bang, count: ds.length, cards: ds, phienBan: phienBan() });
     }
 
@@ -75,26 +131,12 @@ function doPost(e) {
       var ticks = Array.isArray(body.tick) ? body.tick.map(String) : [];
       var boTicks = Array.isArray(body.bo_tick) ? body.bo_tick.map(String) : [];
       if (ticks.length || boTicks.length) {
-        var cur = docThe_(tab_(TAB_THE)).find(function (x) { return x.id === theId; });
+        var cur = docThe_(tab_(TAB_THE), { strictJson: true, onlyId: theId })[0];
         if (!cur) {
           ghiNhatKy_(nguon, action, theId, "khong_tim_thay");
           return jsonOut_({ ok: false, loi: "khong_tim_thay" });
         }
-        var td = Array.isArray(cur.tien_do) ? cur.tien_do.map(function (x) {
-          var item = Object.assign({}, x);
-          var nhan = String(item.nhan || "");
-          var nhanLow = nhan.toLowerCase();
-          for (var i = 0; i < ticks.length; i++) {
-            var q = ticks[i];
-            if (q && (nhan.indexOf(q) !== -1 || nhanLow.indexOf(q.toLowerCase()) !== -1)) item.xong = true;
-          }
-          for (var j = 0; j < boTicks.length; j++) {
-            var qb = boTicks[j];
-            if (qb && (nhan.indexOf(qb) !== -1 || nhanLow.indexOf(qb.toLowerCase()) !== -1)) item.xong = false;
-          }
-          return item;
-        }) : [];
-        patch.tien_do = td;
+        patch.tien_do = capNhatTienDoChinhXac_(cur.tien_do, ticks, boTicks);
       }
       if (body.chuyen_cot !== undefined && body.chuyen_cot !== null && String(body.chuyen_cot).trim() !== "") {
         patch.cot = String(body.chuyen_cot).trim();
@@ -135,6 +177,10 @@ function doPost(e) {
         patch.duong_dan = body.duong_dan;
       }
       var ghiChu = body.ghi_chu ? String(body.ghi_chu).trim() : "";
+      if (ghiChu.length > MAX_GHI_CHU_LEN) {
+        ghiNhatKy_(nguon, action, theId, "ghi_chu_qua_dai");
+        return jsonOut_({ ok: false, loi: "ghi_chu vượt quá " + MAX_GHI_CHU_LEN + " ký tự" });
+      }
       if (!ghiChu && patch.cot && !ticks.length && !boTicks.length) {
         ghiChu = "Chuyển cột: " + patch.cot;
       }
@@ -195,7 +241,6 @@ function doPost(e) {
       var sk = String(body.skill || "").trim();
       if (lenh === "doc") {
         var wfData = sk ? layWorkflow_(sk) : layWorkflow_();
-        if (body.log !== false) ghiNhatKy_(nguon, action, sk || "all", "ok");
         return jsonOut_({ ok: true, workflow: wfData, phienBan: phienBan() });
       }
       if (lenh === "luu_mau") {
@@ -229,61 +274,82 @@ function doPost(e) {
     }
 
     if (action === "upload_drive") {
+      var rootFolderId = String(PropertiesService.getScriptProperties().getProperty("UPLOAD_ROOT_FOLDER_ID") || "").trim();
+      if (!rootFolderId) {
+        ghiNhatKy_(nguon, action, "", "chua_cau_hinh_upload_folder");
+        return jsonOut_({ ok: false, loi: "chua_cau_hinh_UPLOAD_ROOT_FOLDER_ID" });
+      }
       var folderSlug = String(body.folder_slug || "default").trim();
-      var fname = String(body.filename || "file.bin").trim();
+      if (!/^[a-zA-Z0-9._-]{1,80}$/.test(folderSlug)) {
+        return jsonOut_({ ok: false, loi: "folder_slug_khong_hop_le" });
+      }
+      var fname = String(body.filename || "file.bin").trim().replace(/[\/\\]/g, "_").slice(0, 180);
       var mimeType = String(body.mime_type || "application/octet-stream").trim();
-      var b64 = String(body.data_b64 || "");
+      var b64 = String(body.data_b64 || "").trim();
       if (!b64) return jsonOut_({ ok: false, loi: "thieu_data_b64" });
-      var rootIt = DriveApp.getFoldersByName("AgentKanban_Web_Outputs");
-      var rootFolder = rootIt.hasNext() ? rootIt.next() : DriveApp.createFolder("AgentKanban_Web_Outputs");
-      var subIt = rootFolder.getFoldersByName(folderSlug);
-      var subFolder = subIt.hasNext() ? subIt.next() : rootFolder.createFolder(folderSlug);
+      // Kiểm sơ bộ độ dài chuỗi base64 trước khi giải mã để chặn tải trọng > 10 MB
+      if (b64.length > Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 64) {
+        ghiNhatKy_(nguon, action, fname, "vuot_10mb");
+        return jsonOut_({ ok: false, loi: "kich_thuoc_vuot_10mb" });
+      }
       var bytes = Utilities.base64Decode(b64);
-      var blob = Utilities.newBlob(bytes, mimeType, fname);
-      var f = subFolder.createFile(blob);
+      if (bytes.length > MAX_UPLOAD_BYTES) {
+        ghiNhatKy_(nguon, action, fname, "vuot_10mb");
+        return jsonOut_({ ok: false, loi: "kich_thuoc_vuot_10mb" });
+      }
+      var upLock = LockService.getScriptLock();
+      if (!upLock.tryLock(10000)) {
+        return jsonOut_({ ok: false, loi: "he_thong_ban" });
+      }
+      var f;
+      try {
+        var rootFolder = DriveApp.getFolderById(rootFolderId);
+        var subIt = rootFolder.getFoldersByName(folderSlug);
+        var subFolder = subIt.hasNext() ? subIt.next() : rootFolder.createFolder(folderSlug);
+        var blob = Utilities.newBlob(bytes, mimeType, fname);
+        f = subFolder.createFile(blob);
+      } finally {
+        upLock.releaseLock();
+      }
+      ghiNhatKy_(nguon, action, f.getId(), "ok:" + bytes.length + "B");
       return jsonOut_({ ok: true, id: f.getId(), name: f.getName(), webViewLink: f.getUrl() });
     }
 
     // ===== v2: truy nguồn gốc & tra cứu =====
     if (action === "su_kien") {
-      var rsk = ghiSuKien({ the_id: theId || body.the_id, ky: body.ky, tac_gia: body.tac_gia || nguon, loai: body.loai, noi_dung: body.noi_dung, can_cu: body.can_cu, so_chot: body.so_chot, thoi_gian: body.thoi_gian, ma_tags: body.ma_tags });
+      var rsk = ghiSuKien({ the_id: theId || body.the_id, ky: body.ky, tac_gia: nguon, loai: body.loai, noi_dung: body.noi_dung, can_cu: body.can_cu, so_chot: body.so_chot, thoi_gian: body.thoi_gian, ma_tags: body.ma_tags });
       ghiNhatKy_(nguon, action, theId, "ok:" + rsk.su_kien.id + (rsk.warnings.length ? " warn:" + rsk.warnings.join(",") : ""));
       return jsonOut_({ ok: true, su_kien: rsk.su_kien, can_cu_moi: rsk.can_cu_moi, so_chot_moi: rsk.so_chot_moi, warnings: rsk.warnings, phienBan: phienBan() });
     }
     if (action === "can_cu") {
-      var rcc = ghiCanCu(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: body.tac_gia || nguon, key: undefined }));
+      var rcc = ghiCanCu(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: nguon, key: undefined }));
       ghiNhatKy_(nguon, action, theId, "ok:" + rcc.can_cu.id);
       return jsonOut_({ ok: true, can_cu: rcc.can_cu });
     }
     if (action === "so_chot") {
-      var rsc = ghiSoChot(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: body.tac_gia || nguon, key: undefined }));
+      var rsc = ghiSoChot(Object.assign({}, body, { the_id: theId || body.the_id, tac_gia: nguon, key: undefined }));
       ghiNhatKy_(nguon, action, theId, "ok:" + rsc.so_chot.id);
       return jsonOut_({ ok: true, so_chot: rsc.so_chot, replaced_id: rsc.replaced_id, warnings: rsc.warnings });
     }
     if (action === "chi_tiet_the") {
-      ghiNhatKy_(nguon, action, theId, "ok");
       return jsonOut_(Object.assign({ ok: true }, layChiTietThe(theId)));
     }
     if (action === "dong_thoi_gian") {
-      ghiNhatKy_(nguon, action, theId || body.ky || "", "ok");
       return jsonOut_(Object.assign({ ok: true }, dongThoiGian({ the_id: theId, ky: body.ky, loai: body.loai, tac_gia: body.tac_gia, limit: body.limit })));
     }
     if (action === "truy_nguon_so") {
-      ghiNhatKy_(nguon, action, String(body.khoa_chuan || body.so_chot_id || ""), "ok");
       return jsonOut_(Object.assign({ ok: true }, truyNguonSo(String(body.khoa_chuan || body.so_chot_id || ""))));
     }
     if (action === "ro_moc") {
       if (body.buoc !== undefined && body.buoc !== null && body.buoc !== "") {
-        var rm = ghiMoc(String(body.ro || ""), String(body.ky || ""), body.buoc, body.nhan, body.tac_gia || nguon);
+        var rm = ghiMoc(String(body.ro || ""), String(body.ky || ""), body.buoc, body.nhan, nguon);
         ghiNhatKy_(nguon, action, rm.ro + "|" + rm.ky, "ok:" + rm.buoc + "/" + rm.tong);
         return jsonOut_({ ok: true, moc: rm });
       }
-      ghiNhatKy_(nguon, action, "", "doc");
       return jsonOut_(Object.assign({ ok: true }, layMoc()));
     }
     if (action === "tim") {
       var rt = timKiem(body.q, body.bang, body.limit);
-      ghiNhatKy_(nguon, action, String(body.q || "").slice(0, 40), "ok:" + (rt.the.length + rt.su_kien.length + rt.can_cu.length + rt.so_chot.length));
       return jsonOut_(Object.assign({ ok: true }, rt));
     }
 
@@ -291,11 +357,10 @@ function doPost(e) {
       var cfg = docCauHinhRo_();
       var bLoc = String(body.bang || "").trim();
       var outCfg = bLoc ? { ro: { [bLoc]: cfg.ro[bLoc] || [] }, hopLe: { [bLoc]: cfg.hopLe[bLoc] || [] }, mau: { [bLoc]: cfg.mau[bLoc] || {} }, chuan: cfg.chuan, nguon: cfg.nguon } : cfg;
-      ghiNhatKy_(nguon, action, bLoc, "ok:" + cfg.nguon);
       return jsonOut_({ ok: true, cau_hinh: outCfg, phienBan: phienBan() });
     }
     if (action === "them_ro" || action === "sua_ro") {
-      var kq = action === "them_ro" ? themRo(body, body.tac_gia || nguon) : suaRo(body, body.tac_gia || nguon);
+      var kq = action === "them_ro" ? themRo(body, nguon) : suaRo(body, nguon);
       ghiNhatKy_(nguon, action, kq.bang + "|" + kq.ro, "ok");
       return jsonOut_({ ok: true, ro: kq, phienBan: phienBan() });
     }
